@@ -1949,6 +1949,7 @@ local function strip_container_indent(lines)
   local empty_item
   local paragraph_column, table_column
   local paragraph_item
+  local paragraph_reference
   local in_root_code, in_math = false, false
   local code_blanks = {}
   local code_container = 0
@@ -1992,6 +1993,20 @@ local function strip_container_indent(lines)
   local function table_header(header, delimiter, in_paragraph, cell_text)
     local cells, alignments = markdown_table.parse_header(header, delimiter, in_paragraph, cell_text)
     if cells then return { cells = cells, alignments = alignments } end
+  end
+
+  -- Definitions at the start of a paragraph can consume it entirely, leaving
+  -- no title for a Setext underline. Reuse the same normalized source rows.
+  local function paragraph_underline(line, first_reference, last)
+    local level = Markdown.parse_setext_underline(line)
+    if not level or not first_reference then return level end
+    local sources = {}
+    for row = first_reference, last do
+      sources[#sources + 1] = row
+    end
+    local paragraph = vim.list_slice(result, first_reference, last)
+    local _, consumed = Markdown.parse_reference_links(paragraph, origins, sources, indents)
+    if not consumed[#sources] then return level end
   end
 
   local function quoted_header(row, header, outer, owner, inner, in_paragraph)
@@ -2232,11 +2247,14 @@ local function strip_container_indent(lines)
         end
         local table_base = lazy_item and paragraph_column or leaf_column
         local table_body = not opens_item and table_column == leaf_column and markdown_table.is_body_row(leaf)
+        local underline = not opens_item
+          and paragraph_column == leaf_column
+          and paragraph_underline(leaf, paragraph_reference, i - 1)
         -- A task on the first physical list marker owns its checkbox. Other
         -- container prefixes on the same line leave that spelling in the cell.
         local task = opens_item and not origin.list_prefixes and Markdown.task_marker(leaf) or nil
         local cell_text = task and leaf:sub(#task + 1)
-        if not table_body and next_line and #next_line:match "^ *" >= table_base then
+        if not underline and not table_body and next_line and #next_line:match "^ *" >= table_base then
           origin.pipe_table_header = table_header(
             leaf,
             next_line:sub(table_base + 1),
@@ -2264,11 +2282,13 @@ local function strip_container_indent(lines)
           table_column = nil
           if is_fence or result[i]:match "^>" then
             paragraph_column, paragraph_item = nil, nil
-          elseif paragraph_column == leaf_column and Markdown.parse_setext_underline(leaf) then
+          elseif underline then
+            origin.setext_level = underline
             if paragraph_item then expose_block_item(paragraph_item, i) end
             paragraph_column, paragraph_item = nil, nil
           elseif opens_item or not paragraph_column or is_block_start(leaf, true) then
             paragraph_column = not is_block_start(leaf, false) and leaf_column or nil
+            paragraph_reference = leaf:match "^[ \t]*%[" and i or nil
             paragraph_item = opens_item
                 and paragraph_column
                 and item_content ~= ""
@@ -2349,24 +2369,17 @@ local function strip_container_indent(lines)
         goto next_source
       end
     end
-    local was_paragraph = quote.paragraph
     if content:match "^%s*$" and quote.empty_item and quote.items[#quote.items] == quote.empty_item then
       table.remove(quote.items)
     end
-    local sibling = is_list_item(content)
-      and #quote.items > 0
-      and #expand_leading_tabs(content, column):match "^ *" < quote.items[#quote.items]
-    if
-      quote.paragraph
-      and not item_quote
-      and not sibling
-      and quote_paragraph_line(content, column, nil, quote.items[#quote.items])
-    then
-      local inner = quote.items[#quote.items] or 0
-      local header = strip_container_prefix(content, inner, column)
-      local parsed_header = quoted_header(i, header, base, quote, inner, true)
+    local item_column = quote.items[#quote.items] or 0
+    local matched_base = list_ancestor_column(quote.items, fence_mod.indent_columns(content:match "^[ \t]*", column))
+    local missing_item = matched_base < item_column
+    if quote.paragraph and not item_quote and quote_paragraph_line(content, column, missing_item, matched_base) then
+      local header = strip_container_prefix(content, matched_base, column)
+      local parsed_header = quoted_header(i, header, base, quote, item_column, true)
       if parsed_header then
-        collect_quoted_table(i, header, parsed_header, base, quote, inner)
+        collect_quoted_table(i, header, parsed_header, base, quote, item_column)
       else
         origin.continuation_depth = depth
         origin.ancestor_prefix = quote.ancestor_prefix
@@ -2453,6 +2466,7 @@ local function strip_container_indent(lines)
     if col then leaf = item_content end
     quote.empty_item = col and leaf:match "^[ \t]*$" and col or nil
     local paragraph_leaf = col and leaf or strip_container_prefix(leaf, local_base, column)
+    local was_paragraph = quote.paragraph
     local table_base = col or local_base
     local leaf_indent = fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + table_base)
     local html_kind = not quote.fence
@@ -2478,7 +2492,9 @@ local function strip_container_indent(lines)
     if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
       origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
     end
-    local parsed_header = quoted_header(i, paragraph_leaf, base, quote, table_base, false)
+    local in_paragraph = was_paragraph and not missing_item and not col
+    local underline = in_paragraph and paragraph_underline(paragraph_leaf, quote.paragraph_reference, i - 1)
+    local parsed_header = not underline and quoted_header(i, paragraph_leaf, base, quote, table_base, in_paragraph)
     if parsed_header then
       if col then
         quote.child_base, quote.ancestor_prefix = col, ancestor_prefix .. string.rep(" ", col)
@@ -2508,15 +2524,19 @@ local function strip_container_indent(lines)
         quote.indented, quote.code_blanks = false, nil
       end
     end
-    if was_paragraph and Markdown.parse_setext_underline(paragraph_leaf) and quote.paragraph_item then
-      expose_block_item(quote.paragraph_item, i, quote)
+    if underline then
+      origin.setext_level = underline
+      if quote.paragraph_item then expose_block_item(quote.paragraph_item, i, quote) end
     end
     quote.paragraph = not origin.code
-      and not (was_paragraph and Markdown.parse_setext_underline(paragraph_leaf))
+      and not underline
       and not is_block_start(
         expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
         not col and was_paragraph
       )
+    if quote.paragraph and (col or not was_paragraph) then
+      quote.paragraph_reference = paragraph_leaf:match "^[ \t]*%[" and i or nil
+    end
     if col and quote.paragraph then
       quote.paragraph_item = {
         row = i,
@@ -3604,6 +3624,7 @@ function ContentBuilder:render_document(lines, opts)
     if
       not sources
       or not next_origin
+      or next_origin.pipe_table
       or next_src ~= sources[#sources] + 1
       or origin.code
       or origin.html
@@ -3617,15 +3638,7 @@ function ContentBuilder:render_document(lines, opts)
     then
       return nil
     end
-    local underline = lines[idx + 1]
-    for _ = 1, depth do
-      if not underline:match "^>" then return nil end
-      underline = underline:gsub("^>[ \t]?", "", 1)
-    end
-    if origin.list_column then
-      underline = strip_container_prefix(underline, origin.list_column, next_origin.quote_columns[depth])
-    end
-    return markdown.parse_setext_underline(underline)
+    return next_origin.setext_level
   end
 
   local function render_html_row(src, display_indent, quote_prefix)

@@ -2560,6 +2560,8 @@ end
 
 --- Strip only explicit containers; lazy quote continuation belongs to block parsing.
 local function reference_content(line, origin)
+  -- An accepted underline closes its paragraph, including any unfinished definition.
+  if origin and origin.setext_level then return "", #origin.quote_columns, false end
   -- The source parser already removed every enclosing list and quote.
   -- An empty masked row must still separate definitions across opaque blocks.
   if origin and origin.list_content and line ~= "" then return origin.list_content, #origin.quote_columns, true end

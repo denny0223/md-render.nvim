@@ -187,6 +187,89 @@ test("explicit quotes keep heading rank, containers and consumed underline rows"
   eq(content.source_line_map[#content.lines], 3, "outside paragraph source row")
 end)
 
+test("an accepted Setext underline cannot supply a multiline reference destination", function()
+  for _, prefix in ipairs { "", "> " } do
+    for _, case in ipairs {
+      { "- ", "#handbook", 2 },
+      { "  --\t", "#handbook", 2 },
+      { "=\t", "#handbook", 1 },
+      { "+ ", "+" },
+      { "*\t", "*" },
+      { "1. ", "1." },
+      { "    -", "-" },
+      { "<->", "-" },
+      { "- item", "#handbook" },
+    } do
+      local content =
+        build { prefix .. "[manual]:", prefix .. case[1], "", "[Read][manual]", "", "[manual]: #handbook" }
+      local link = content.link_metadata[#content.link_metadata]
+      eq({ link.url, content.source_line_map[link.line + 1] }, { case[2], 4 }, "Read keeps its reference and source")
+      local heading = content.heading_anchors.manual
+      if case[3] then
+        eq(content.source_line_map[heading + 1], 1, "the physical label becomes the heading")
+        eq(#spans(content, "MdRenderH" .. case[3]), 1, "accepted Setext level")
+      else
+        eq(heading, nil, "the source has no Setext heading")
+      end
+    end
+  end
+end)
+
+test("quoted Setext underlines belong to the same list item as the heading", function()
+  for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
+    local content =
+      build { "- Parent", "  - Child", "  > Recovery", case[1], "", "[Read](#recovery)", "", "# Recovery" }
+    local row = assert(content.heading_anchors.recovery) + 1
+    eq(content.source_line_map[row], case[2], "the link reaches the first physical Recovery heading")
+  end
+end)
+
+test("a Setext underline closes its paragraph before a possible GFM table delimiter", function()
+  for _, prefix in ipairs { { "", "" }, { "> ", "> " }, { "- ", "  " }, { "> - ", ">   " }, { "- > ", "  > " } } do
+    for _, underline in ipairs { "====", "-", "--", "---" } do
+      local content = build {
+        prefix[1] .. "Plan",
+        prefix[2] .. underline,
+        prefix[2] .. "| --- |",
+        prefix[2] .. "Deploy [Runbook](#desk) | [Backup](#desk)",
+        "",
+        "# Desk",
+      }
+      local heading = assert(content.heading_anchors.plan, "the paragraph becomes a heading")
+      eq(content.source_line_map[heading + 1], 1, "heading source")
+      eq(content.table_lines, {}, "the underline cannot start a second block")
+      eq(#content.link_metadata, 2, "both ordinary paragraph links stay visible")
+      for _, link in ipairs(content.link_metadata) do
+        eq(link.url, "#desk", "link target")
+      end
+    end
+  end
+end)
+
+test("a Setext-looking row can belong to a real table", function()
+  for _, case in ipairs {
+    { { "====", "| --- |" }, "", 1 },
+    { { "> Plan", "====", "> | --- |" }, "> ", 2 },
+    { { "> - Plan", "> ====", ">   | --- |" }, ">   ", 2 },
+    { { "Plan", "    ====", "| --- |" }, "", 2 },
+    { { "[r]:", "/guide", "---", "| --- |" }, "", 3 },
+    { { "> [r]: /guide", "> --", "> | --- |" }, "> ", 2 },
+    { { "Plan", "====", "| --- |", "| :- |" }, "", 3 },
+    { { "Heading", "| --- |", "====", "| --- |" }, "", 1 },
+  } do
+    local source, prefix, first = unpack(case)
+    source[#source + 1] = prefix .. "Deploy [Runbook](#desk) | [Extra](#extra)"
+    local content, rows = build(source), {}
+    for row, src in ipairs(content.source_line_map) do
+      if content.table_lines[row - 1] then rows[#rows + 1] = src end
+    end
+    eq(rows[1], first, "the table keeps its own header")
+    eq(rows[#rows], #source, "the final body row stays in the table")
+    eq(#content.link_metadata, 1, "the one-column table drops only its excess cell")
+    eq(content.link_metadata[1].url, "#desk", "the retained cell has its original link")
+  end
+end)
+
 local rich = "**粗體** [連結](https://example.invalid/a?x=1&amp;y=2) #"
 test("Setext title keeps exact Unicode inline ranges and literal closing hashes", function()
   local semantic = markdown.render(rich, nil, nil, nil, nil, true, { semantic = true })

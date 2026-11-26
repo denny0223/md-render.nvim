@@ -85,7 +85,8 @@ function MarkdownTable.is_body_row(line, in_paragraph)
   if text == "" then return false end
   -- Four columns start code between blocks, but continue an open paragraph.
   if fence_mod.indent_columns(indent) >= 4 then return in_paragraph or false end
-  if text:sub(1, 1) == "|" then return true end
+  -- A lone outer pipe has no cell. Two pipes delimit an empty cell.
+  if text:sub(1, 1) == "|" then return text:find("%S", 2) ~= nil end
   if fence_mod.opening(line) then return false end
   -- Images, autolinks and inline HTML remain cell content. Complete HTML
   -- tags on their own line and block tags still end the table.

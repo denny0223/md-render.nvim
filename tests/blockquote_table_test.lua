@@ -200,6 +200,32 @@ for _, state in ipairs { "x", "X", " ", "-" } do
   end)
 end
 
+-- Removing a checkbox for display must not turn the first cell into a
+-- quote, comment, code fence or math block. The body and following text
+-- remain separate blocks with independent link targets.
+for _, header in ipairs { "> 5m", "<!--", "%%", "$$", "```md" } do
+  with_split({
+    "- [x] " .. header,
+    "  |---|",
+    "  [Inside](#inside)|[Extra](#extra)",
+    "",
+    "[After](#after)",
+    "",
+    "# Inside",
+    "# After",
+  }, function(s)
+    local c = s.content
+    assert(c.lines[s:source_to_rendered(1) + 1]:find(header, 1, true), "visible header: " .. header)
+    assert(c.table_lines[s:source_to_rendered(3) - 1], "body stays in the one-column table")
+    eq(#c.link_metadata, 2, "only the retained body cell and following paragraph are linked")
+    for i, expected in ipairs { { "#inside", 3, 7 }, { "#after", 5, 8 } } do
+      local link = c.link_metadata[i]
+      eq({ link.url, c.source_line_map[link.line + 1] }, { expected[1], expected[2] }, "physical link source")
+      eq(enter(s, link.line + 1, link.col_start), expected[3], "link reaches its own heading")
+    end
+  end)
+end
+
 -- Stripping a checkbox can turn the following pipe into the outer border.
 -- The remaining cell count still decides whether this is a table.
 for _, case in ipairs { { "|---|", true }, { "---|---", false } } do
@@ -223,6 +249,27 @@ for _, container in ipairs { { "- - ", "    " }, { "> - ", ">   " } } do
     eq(s.content.table_lines[link.line], true, "the first cell owns the reference")
     eq(enter(s, link.line + 1, link.col_start), 6, "the cell reference still opens Archive")
   end)
+end
+
+-- A lone outer pipe starts a paragraph. A row with an empty cell keeps
+-- the following row inside the table, where its third cell is discarded.
+for _, prefix in ipairs { "", "> " } do
+  for _, body in ipairs { "|", " |  ", "||", "| |", [[\|]] } do
+    with_split(
+      { prefix .. "A|B", prefix .. "-|-", prefix .. body, prefix .. "X|Y|[Pager](#pager)", "", "# Pager" },
+      function(s)
+        local c = s.content
+        if vim.trim(body) == "|" then
+          local link = assert(c.link_metadata[1], "outside link is visible")
+          assert(not c.table_lines[link.line], "the link is in the paragraph after the table")
+          eq(enter(s, link.line + 1, link.col_start), 6, "outside link reaches its heading")
+        else
+          assert(c.table_lines[s:source_to_rendered(4) - 1], "row after the empty or escaped cell is in the table")
+          eq(#c.link_metadata, 0, "an extra third cell has no clickable target")
+        end
+      end
+    )
+  end
 end
 
 local png = vim.fn.getcwd() .. "/tests/fixtures/test_4x4.png"

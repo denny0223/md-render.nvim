@@ -2229,7 +2229,9 @@ local function strip_container_indent(lines)
             expose_block_item({
               row = i,
               column = col,
-              content = cell_text or leaf,
+              -- The parsed cells own the text after the checkbox. Keep the
+              -- source leaf intact so later block passes cannot reopen it.
+              content = leaf,
               prefix = prefix,
             }, i)
           end
@@ -2269,8 +2271,9 @@ local function strip_container_indent(lines)
     local base = #(indents[i] or "")
     if quote and quote.base ~= base then quote = nil end
     -- Match the required list columns at each quote, allowing the marker's
-    -- optional indentation to vary. An exit resumes its surviving parent.
-    while quote and (quote.parent or quote.fence or quote.html or quote.comment) do
+    -- optional indentation to vary. A new list marker starts a different
+    -- item even when its quote is at the preceding item's content column.
+    while quote and (origin.list_prefixes or quote.parent or quote.fence or quote.html or quote.comment) do
       local inner = quote.fence and quote.fence.container or quote.html and quote.html.container or 0
       if quoted_container_row(lines[i], base, quote, inner) then break end
       if quote.fence then origin.code = false end

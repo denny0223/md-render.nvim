@@ -162,6 +162,28 @@ local function separator_columns(content, src)
   return count
 end
 
+-- A quote on a new item's marker line cannot inherit the preceding item's
+-- open list, fence or HTML block, even at the same content column.
+for _, prefixes in ipairs {
+  { "- > ", "- > ", "  > " },
+  { "1) > ", "2) > ", "   > " },
+  { "-\t> ", "+\t> ", "\t> " },
+  { "> - > ", "> - > ", ">   > " },
+  { "- > - > ", "  > - > ", "  >   > " },
+} do
+  local first, sibling, continued = unpack(prefixes)
+  for _, previous in ipairs { "- a", "```", "<pre>" } do
+    local source = { first .. previous, sibling .. "H|B", continued .. "-|-", continued .. "x|[pager](#p)|[extra](#e)" }
+    local content = build(source)
+    eq(table_sources(content), { 2, 3, 4 }, "the new item owns a complete table")
+    eq(#content.link_metadata, 1, "only the retained body cell has a link")
+    local link = content.link_metadata[1]
+    eq({ link.url, content.source_line_map[link.line + 1] }, { "#p", 4 }, "the body link stays on its source")
+    source[2] = continued .. "H|B"
+    eq(table_sources(build(source)), {}, "continuing the same item retains its previous block")
+  end
+end
+
 -- The first quote returns from Child to Parent. Leaving Parent starts a
 -- different quote even when the two quote markers have the same depth.
 for _, items in ipairs {

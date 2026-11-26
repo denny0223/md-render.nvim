@@ -717,6 +717,39 @@ do
   assert_eq(c.lines[#c.lines], "r", "math-looking code cannot mask the following reference")
 end
 
+do
+  local c = build {
+    "> $$",
+    "> first",
+    "> second",
+    ">",
+    "> - item",
+    ">   continuation",
+    ">",
+    "> [guide]: #target",
+    "> ```lua",
+    "> [hidden]: #wrong",
+    "> ```",
+    "> $$",
+    "",
+    "[guide] [hidden]",
+  }
+  assert_eq(c.lines, {
+    "│ $$",
+    "│ first second",
+    "│ ",
+    "│ • item continuation",
+    "│ ",
+    "│ [hidden]: #wrong",
+    "│ $$",
+    "",
+    "guide [hidden]",
+  }, "quoted dollar markers preserve paragraphs, lists, definitions and fenced code")
+  assert_eq(c.code_blocks[1].source_lines, { "[hidden]: #wrong" }, "the fence owns its definition-looking text")
+  assert_eq(#c.link_metadata, 1, "only the quoted definition outside code resolves")
+  assert_eq(c.link_metadata[1] and c.link_metadata[1].url, "#target", "the quoted definition retains its target")
+end
+
 -- Quoted list fences use the item's content column, even when it exceeds
 -- three spaces. Relative indent 0..3 opens code; four spaces stays in text.
 for _, number in ipairs { "10", "999999999" } do

@@ -1915,7 +1915,7 @@ local function strip_container_indent(lines)
   local html
   local comment_state
   local comment_start
-  local quote, math_quote
+  local quote
   local empty_item
   local paragraph_column, table_column
   local paragraph_item
@@ -1944,7 +1944,7 @@ local function strip_container_indent(lines)
     local origin = origins[item.row]
     origin.list_prefixes = origin.list_prefixes or {}
     origin.list_prefixes[#origin.list_prefixes + 1] = item.prefix
-    list_bases[item.row] = nil
+    list_bases[item.row], origin.list_content = nil, nil
     if quoted then
       result[item.row] = string.rep("> ", #origin.quote_columns) .. string.rep(" ", item.column) .. item.content
       for row = item.row, last do
@@ -1974,13 +1974,9 @@ local function strip_container_indent(lines)
   local function collect_quoted_table(row, header, parsed_header, outer, owner, inner)
     local origin = origins[row]
     local rows = { header }
-    if math_quote then
-      origin.literal_table_row = true
-      list_bases[row] = nil
-    else
-      origin.pipe_table, origin.pipe_table_header = rows, parsed_header
-      if inner > 0 then origin.list_column = inner end
-    end
+    origin.pipe_table, origin.pipe_table_header = rows, parsed_header
+    if inner > 0 then origin.table_list_column = inner end
+    list_bases[row], origin.list_content = nil, nil
     local markers = string.rep("> ", owner.depth) .. string.rep(" ", inner)
     local index = row + 1
     while index <= #lines do
@@ -1994,7 +1990,6 @@ local function strip_container_indent(lines)
         list_gaps = owner.list_gaps,
         ancestor_prefix = scaffold .. string.rep(" ", inner),
         list_column = origin.list_column,
-        literal_table_row = origin.literal_table_row,
       }
       result[index] = markers .. leaf
       index = index + 1
@@ -2006,9 +2001,6 @@ local function strip_container_indent(lines)
     if origins[i] then goto next_source end -- An accepted table already owns this physical row.
     local origin = { column = 0, quote_columns = {} }
     origins[i] = origin
-    if math_quote and not quoted_container_row(line, math_quote.base, math_quote, math_quote.inner) then
-      math_quote = nil
-    end
     if html then
       in_root_code, code_blanks = false, {}
       local blank = line:match "^[ \t]*$"
@@ -2171,7 +2163,9 @@ local function strip_container_indent(lines)
         line, base, col, item_content = peel_list_children(line, 0, base, col, item_content, item_cols, origin, "")
         local ws = #line:match "^ *"
         result[i] = line
-        if col then list_bases[i] = base end
+        if col then
+          list_bases[i], origin.list_content = base, item_content
+        end
         empty_item = col and item_content == "" and col or nil
         local opens_item = col ~= nil
         if origin.list_prefixes and not col and ws - base >= 4 then
@@ -2376,7 +2370,6 @@ local function strip_container_indent(lines)
       )
       if item_quote or #(origin.list_prefixes or {}) > prefixes_before then quote.child_base = local_base end
       if quote.child_base and local_base < quote.child_base then quote.child_base = quote.columns and 0 or nil end
-      if col then list_bases[i] = local_base end
     end
     origin.list_column = quote.child_base and local_base or nil
     -- Each accepted prefix consumes source bytes. Reuse the same marker
@@ -2420,7 +2413,9 @@ local function strip_container_indent(lines)
         string.rep(" ", base) .. ancestor_prefix
       )
       origin.list_column, quote.child_base = local_base, local_base
-      list_bases[i] = col and local_base or nil
+    end
+    if col then
+      list_bases[i], origin.list_content = local_base, item_content
     end
     if origin.list_prefixes and not col then origin.ancestor_prefix = ancestor_prefix .. string.rep(" ", local_base) end
     result[i] = string.rep("> ", depth) .. content
@@ -2449,24 +2444,16 @@ local function strip_container_indent(lines)
         goto next_source
       end
     end
-    -- Quoted dollar markers suppress tables while ordinary quote blocks still parse normally.
+    -- A multiline reference title can own this marker. Resolve it with tables after definitions are known.
     if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
-      if not math_quote then
-        math_quote = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
-      elseif math_quote.depth == depth and math_quote.inner == table_base then
-        math_quote = nil
-      end
+      origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
     end
     local parsed_header = quoted_header(i, paragraph_leaf, base, quote, table_base, false)
     if parsed_header then
-      if col and not math_quote then
-        expose_block_item({
-          row = i,
-          column = col,
-          content = leaf,
-          scaffold = ancestor_prefix,
-          prefix = list_prefix_entry(content, local_base, origin, string.rep(" ", base) .. ancestor_prefix),
-        }, i, quote)
+      if col then
+        quote.child_base, quote.ancestor_prefix = col, ancestor_prefix .. string.rep(" ", col)
+        origin.table_item = list_prefix_entry(content, local_base, origin, string.rep(" ", base) .. ancestor_prefix)
+        origin.table_item.ancestor_prefix = quote.ancestor_prefix
       end
       collect_quoted_table(i, paragraph_leaf, parsed_header, base, quote, table_base)
       goto next_source
@@ -2647,7 +2634,7 @@ local function join_paragraph_continuations(
         and not comment_state
         and Markdown.is_math_fence(line)
       if math_boundary then in_math = not in_math end
-      if in_math or math_boundary or line_origin.literal_table_row then
+      if in_math or math_boundary or line_origin.suppressed_table_row then
         flush_para()
         table.insert(result, line)
         table.insert(result_indices, src)
@@ -2807,36 +2794,58 @@ local function join_paragraph_continuations(
 end
 
 --- Preserve physical boundaries while masking comments and validated tables.
-local function preprocess_multiline_html(lines, src_indices, container_indents, source_origins)
+local function preprocess_multiline_html(lines, src_indices, container_indents, source_origins, original_lines)
   local comments, table_rows = {}, {}
   local open_fence, comment_state, comment_owner
-  local in_math = false
+  local in_math, math_quote = false, nil
   local masked = {}
   for index, line in ipairs(lines) do
     local origin = source_origins[src_indices[index]]
-    masked[index] = (origin.code or origin.html or origin.literal_table_row) and "" or line
+    masked[index] = (origin.code or origin.html) and "" or line
   end
-  local _, _, definition_ends = Markdown.parse_reference_links(masked, source_origins, src_indices)
+  local _, _, definition_ends = Markdown.parse_reference_links(masked, source_origins, src_indices, container_indents)
   local reference_end = 0
   for idx, line in ipairs(lines) do
     local src = src_indices[idx]
     local origin = source_origins[src]
     local quoted_table, header = origin.pipe_table, origin.pipe_table_header
     origin.pipe_table, origin.pipe_table_header = nil, nil
+    if math_quote and not quoted_container_row(original_lines[src], math_quote.base, math_quote, math_quote.inner) then
+      math_quote = nil
+    end
     if comment_state == "html" and comment_owner ~= origin.html then comment_state = nil end
-    if origin.code or origin.literal_table_row then goto next_row end
+    if origin.code then goto next_row end
     if idx <= reference_end then goto next_row end
     local math_boundary = not origin.html and not open_fence and not comment_state and Markdown.is_math_fence(line)
     if math_boundary then in_math = not in_math end
     if in_math or math_boundary or table_rows[src] then goto next_row end
     if not origin.html and not open_fence and not comment_state then
+      local marker = origin.quoted_math_marker
+      if marker then
+        if not math_quote then
+          math_quote = marker
+        elseif marker.depth == math_quote.depth and marker.inner == math_quote.inner then
+          math_quote = nil
+        end
+      end
       local last = quoted_table and idx + #quoted_table
         or (header and table_end(lines, idx, src_indices, container_indents, source_origins))
-      if last then
+      if quoted_table and math_quote then
+        for row = idx, last - 1 do
+          source_origins[src_indices[row]].suppressed_table_row = true
+        end
+      elseif last then
+        if origin.table_item then
+          origin.list_prefixes = origin.list_prefixes or {}
+          origin.list_prefixes[#origin.list_prefixes + 1] = origin.table_item
+          origin.ancestor_prefix = origin.table_item.ancestor_prefix
+        end
         origin.pipe_table = quoted_table or vim.list_slice(lines, idx, last - 1)
         origin.pipe_table_header = header
         for row = idx, last - 1 do
-          table_rows[src_indices[row]] = true
+          local source = src_indices[row]
+          table_rows[source] = true
+          if origin.table_list_column then source_origins[source].list_column = origin.table_list_column end
         end
         goto next_row
       end
@@ -2892,7 +2901,7 @@ local function fenced_code_lines(
       and not open_fence
       and not comment_state
       and Markdown.is_math_fence(line)
-    if origin.code or origin.literal_table_row then
+    if origin.code then
       code_lines[src] = true
       goto next_line
     end
@@ -3102,13 +3111,14 @@ function ContentBuilder:render_document(lines, opts)
   lines, container_indents, source_origins, list_bases = strip_container_indent(lines)
   mark_html_token_rows(lines, source_origins, list_bases)
   lines, src_indices, comments, table_rows =
-    preprocess_multiline_html(lines, src_indices, container_indents, source_origins)
+    preprocess_multiline_html(lines, src_indices, container_indents, source_origins, original_lines)
   local code_lines =
     fenced_code_lines(lines, src_indices, container_indents, source_origins, comments, nil, nil, list_bases)
   local ref_links, consumed_refs = markdown.parse_reference_links(
     definition_lines(lines, src_indices, comments, code_lines, table_rows, source_origins),
     source_origins,
-    src_indices
+    src_indices,
+    container_indents
   )
   local reference_defs = {}
   for index in pairs(consumed_refs) do

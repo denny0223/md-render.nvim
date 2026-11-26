@@ -2559,7 +2559,10 @@ function Markdown.is_block_start(line, in_paragraph)
 end
 
 --- Strip only explicit containers; lazy quote continuation belongs to block parsing.
-local function reference_content(line)
+local function reference_content(line, origin)
+  -- The source parser already removed every enclosing list and quote.
+  -- An empty masked row must still separate definitions across opaque blocks.
+  if origin and origin.list_content and line ~= "" then return origin.list_content, #origin.quote_columns, true end
   local depth, column = 0, 0
   while depth < inline.MAX_NESTING do
     local prefix, gap, content = line:match "^( ? ? ?>)([ \t]?)(.*)$"
@@ -2569,6 +2572,8 @@ local function reference_content(line)
     line, depth = string.rep(" ", math.max(0, width - 1)) .. content, depth + 1
     column = column + math.min(width, 1)
   end
+  if origin then return line, depth, false end
+  -- Standalone callers can recognize only explicit markers in the supplied text.
   local prefix, gap, content = line:match "^( ? ? ?[-*+])([ \t]+)(.*)$"
   if not content and Markdown.list_marker_type(line) then
     prefix, gap, content = line:match "^( ? ? ?%d+[.)])([ \t]+)(.*)$"
@@ -2583,21 +2588,41 @@ end
 --- Parse definitions at paragraph starts, retaining input indices for consumption.
 --- Masked code/comment rows must remain blank input rows, never disappear.
 ---@param lines string[]
----@param origins? table original physical columns and accepted container continuations
+---@param origins? table original quote columns, accepted list contents and container continuations
 ---@param src_indices? integer[] original row for each input line
+---@param container_indents? table<integer, string> accepted outer list indentation by original row
 ---@return table<string, string> refs normalized source label to decoded URL
 ---@return table<integer, boolean> consumed 1-based input rows owned by valid definitions
 ---@return table<integer, integer> definition_ends definition's first input row to its last
-Markdown.parse_reference_links = function(lines, origins, src_indices)
+Markdown.parse_reference_links = function(lines, origins, src_indices, container_indents)
   local refs, consumed, definition_ends = {}, {}, {}
   local first = 1
   while first <= #lines do
     local parts, starts = {}, {}
-    local _, depth = reference_content(lines[first])
+    local first_src = src_indices and src_indices[first] or first
+    local first_origin = origins and origins[first_src]
+    local _, depth = reference_content(lines[first], first_origin)
     local last, offset = first, 1
     while last <= #lines do
-      local content, current_depth, item = reference_content(lines[last])
+      local src = src_indices and src_indices[last] or last
+      local origin = origins and origins[src]
+      local content, current_depth, item = reference_content(lines[last], origin)
       if current_depth ~= depth or (last > first and item) then break end
+      -- Normalized quotes can have identical spelling after leaving a list.
+      -- Standalone callers have only the explicit markers checked above.
+      if last > first and first_origin then
+        if
+          origin
+          and (
+            origin.list_prefixes
+            or origin.table_item
+            or origin.list_gaps ~= first_origin.list_gaps
+            or (depth > 0 and container_indents and container_indents[src] ~= container_indents[first_src])
+          )
+        then
+          break
+        end
+      end
       parts[#parts + 1], starts[#starts + 1] = content, offset
       offset = offset + #content + 1
       last = last + 1

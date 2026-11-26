@@ -473,6 +473,23 @@ test("literal markers in table cells do not claim a footnote backlink", function
   eq(headings.footnote_anchors, {}, "links to headings with footnote-like names cannot create footnote anchors")
 end)
 
+test("real table cells cannot define references or footnotes", function()
+  local content = build {
+    "> A|B",
+    "> -|-",
+    "> | [shadow]: #draft | [^n]: false note |",
+    "",
+    "[shadow] See[^n]",
+    "",
+    "[^n]: real note",
+  }
+  assert(content.table_lines[2], "the definition-like text belongs to the body row")
+  eq(content.lines[5], "[shadow] See¹", "only the real footnote resolves")
+  eq(content.lines[#content.lines], "¹ real note", "the footnote uses its document definition")
+  eq(content.source_line_map[content.footnote_anchors["footnote-def-n"] + 1], 7, "footnote target source")
+  eq(content.source_line_map[content.footnote_anchors["footnote-ref-n"] + 1], 3, "first visible backlink in cell")
+end)
+
 test("a footnote hidden by video fallback leaves its backlink to a visible cell", function()
   for _, width in ipairs { 19, 80 } do
     local content = build({

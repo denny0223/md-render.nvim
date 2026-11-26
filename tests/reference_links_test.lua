@@ -345,6 +345,29 @@ test("multiline reference titles retain table-looking source rows", function()
   end
 end)
 
+test("quoted dollar markers preserve definitions across table-shaped rows", function()
+  for _, case in ipairs {
+    { { "[guide]: #guide", "|---|" }, { "│ |---|" } },
+    { { '[guide]: #guide "open', "H|T", "-|-", 'close"' }, {} },
+    { { '[guide]: #guide "open', "H|T", "-|-", "$$", "H|T", "-|-", 'close"' }, {} },
+  } do
+    local source = { "> $$" }
+    for _, line in ipairs(case[1]) do
+      source[#source + 1] = "> " .. line
+    end
+    vim.list_extend(source, { "> $$", "", "[guide]" })
+    local content = build(source)
+    local expected = vim.list_extend({ "│ $$" }, case[2])
+    vim.list_extend(expected, { "│ $$", "guide" })
+    eq(visible(content), expected, "only the definition and its complete title are consumed")
+    eq(link_texts(content), { { "guide", "#guide", #source } }, "outside reference retains its physical source")
+    eq(content.table_lines, {}, "a valid title can own an entire table-shaped run")
+  end
+  local invalid = build { "> $$", '> [guide]: #guide "open', "> H|T", "> -|-", "> $$", "", "[guide]" }
+  eq(link_texts(invalid), {}, "an unclosed same-line title cannot publish a destination")
+  eq(invalid.lines[2], '│ [guide]: #guide "open', "malformed definition remains visible")
+end)
+
 test("a completed reference title still permits a later table", function()
   local source = {
     '[ref]: /url "title',
@@ -375,6 +398,68 @@ test("a completed reference title still permits a later table", function()
     { "ref", "/url", 11 },
     { "other", "/other", 11 },
   }, "definitions remain available inside and after the table")
+end)
+
+test("a quoted definition's dollar-only title row leaves later tables active", function()
+  for _, math_open in ipairs { false, true } do
+    local source = math_open and { "> $$" } or {}
+    vim.list_extend(source, { '> [guide]: #guide "Pricing', "> $$", '> per visit"' })
+    if math_open then source[#source + 1] = "> $$" end
+    source[#source + 1] = ">"
+    local header = #source + 1
+    local marker, indent = math_open and "- " or "", math_open and "  " or ""
+    vim.list_extend(source, {
+      "> " .. marker .. "Desk | Contact",
+      "> " .. indent .. "--- | ---",
+      "> " .. indent .. "North | [guide] | [Pager](#pager)",
+      "",
+      "# Guide",
+      "# Pager",
+    })
+    local c = build(source)
+    local rows = {}
+    for row, src in ipairs(c.source_line_map) do
+      if c.table_lines[row - 1] then rows[#rows + 1] = src end
+    end
+    eq(rows, { header, header + 1, header + 2 }, "only the later two-column table renders")
+    eq(link_texts(c), { { "guide", "#guide", header + 2 } }, "the excess Pager cell has no target")
+    eq(c.source_line_map[Links.anchor_row("#guide", c) + 1], header + 4, "the guide points to its heading")
+  end
+end)
+
+test("a quoted table item ends a title and its cells cannot consume later dollar markers", function()
+  local nested = build {
+    "> - team",
+    ">",
+    '>   [guide]: #guide "open',
+    ">     - H|T",
+    ">       -|-",
+    ">       North|[contact](#guide)",
+    '>   close"',
+    "",
+    "[guide]",
+  }
+  eq(link_texts(nested), { { "contact", "#guide", 6 } }, "a new nested item ends the incomplete definition")
+  local cells = build {
+    "> H|T",
+    "> -|-",
+    "> =",
+    '> [fake]: #draft "open',
+    "> $$",
+    '> closer"',
+    ">",
+    "> A|B",
+    "> -|-",
+    "> x|y|[visible](#pager)",
+    "> $$",
+    "> A|B",
+    "> -|-",
+    "> x|y|[clipped](#pager)",
+    "",
+    "[fake]",
+  }
+  eq(link_texts(cells), { { "visible", "#pager", 10 } }, "the cell cannot turn its apparent title into a math closer")
+  eq(cells.lines[#cells.lines], "[fake]", "the table cell cannot define the outside reference")
 end)
 
 test("malformed definitions and unresolved uses remain text", function()
@@ -421,6 +506,56 @@ test("definitions cannot interrupt paragraphs or cross quote boundaries", functi
   assert(table.concat(content.lines, "\n"):find("[foo]: /url", 1, true), "definition-like paragraph remains")
   eq(markdown.parse_reference_links { "> [foo]:", "/outside" }, {}, "quote boundary")
 end)
+
+test("reference paragraphs and multiline definitions stay in their source container", function()
+  local function read(first, second)
+    return build { "> 10) Checklist", first, second, "", "[guide]", "", "# Guide" }
+  end
+  local link = { { "guide", "#guide", 5 } }
+  local inside, outside, shifted = ">     > ", "> > ", ">       > "
+  eq(link_texts(read(inside .. "prepare", outside .. "[guide]: #guide")), link, "new quote starts a definition")
+  eq(link_texts(read(inside .. "prepare", shifted .. "[guide]: #guide")), {}, "same paragraph remains open")
+  eq(link_texts(read(inside .. "[guide]:", outside .. "#guide")), {}, "a destination cannot leave the list")
+  eq(link_texts(read(inside .. "[guide]:", shifted .. "#guide")), link, "same item accepts a multiline destination")
+  eq(link_texts(read("- > prepare", "- > [guide]: #guide")), link, "a same-column sibling starts a paragraph")
+  eq(link_texts(read("> - > [guide]:", "> - > #guide")), {}, "a destination cannot cross sibling items")
+  eq(link_texts(read("- > [guide]:", "> #guide")), {}, "a quote outside a root item has a different owner")
+  local title = read(inside .. "[guide]: #guide", outside .. '"Public notes"')
+  eq(link_texts(title), link, "the destination remains valid without the outside title")
+  assert(table.concat(title.lines, "\n"):find('"Public notes"', 1, true), "the outside title remains visible")
+  eq(link_texts(read(inside .. '[guide]: #guide "start', outside .. 'end"')), {}, "an open title cannot escape")
+  eq(link_texts(read(inside .. '[guide]: #guide "start', shifted .. 'end"')), link, "a title stays in its item")
+end)
+
+test("nested list paragraphs keep definition-looking continuations visible", function()
+  for _, case in ipairs {
+    { { "- Parent", "  - - History", "[R]: #old" }, 2 },
+    { { "> - Parent", ">   - 1) History", ">       [R]: #old" }, 2 },
+    { { "> - Parent", ">   - - History", "[R]: #old" }, 2 },
+    { { "- Parent", "  10. - History", "[R]: #old" }, 1 },
+    { { "- A|B", "  -|-", "  a|b", "  - - History", "[R]: #old" }, 4 },
+  } do
+    local source, paragraph_row = unpack(case)
+    local use_row = #source + 2
+    vim.list_extend(source, { "", "[Use][R]", "", "[R]: #new" })
+    local content = build(source)
+    assert(table.concat(content.lines, "\n"):find("History R: #old", 1, true), "the old target stays in the paragraph")
+    eq(link_texts(content), { { "R", "#new", paragraph_row }, { "Use", "#new", use_row } }, "visible links and sources")
+  end
+end)
+
+test("blank, indented-code and new-item boundaries allow the first valid definition", function()
+  for _, source in ipairs {
+    { "- Parent", "  - - History", "", "[R]: #old" },
+    { "    - History", "[R]: #old" },
+    { "> - Parent", ">   - - History", ">   - - [R]:", ">       #old" },
+  } do
+    local use_row = #source + 2
+    vim.list_extend(source, { "", "[Use][R]", "", "[R]: #new" })
+    eq(link_texts(build(source)), { { "Use", "#old", use_row } }, "the first definition keeps its destination")
+  end
+end)
+
 test("definition removal preserves the next block's source", function()
   local content = build { "[foo]:", "/url", "'unused title'", "bar", "===", "", "[foo]" }
   eq(link_texts(content), { { "foo", "/url", 7 } }, "mapping past multiline definition")

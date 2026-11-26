@@ -712,6 +712,20 @@ do
   local c = build { "> $$", "> ```lua", "> local a = 1", "> ```", "> $$" }
   assert_eq(c.lines, { "│ $$", "│ local a = 1", "│ $$" }, "quoted math delimiters remain ordinary quote text")
   assert_eq(c.code_blocks[1].source_lines, { "local a = 1" }, "quoted literal math markers do not swallow code")
+  for _, item in ipairs {
+    { "> 10) Steps" },
+    { "> 10) H | T", ">     --- | ---", ">     north | detail" },
+  } do
+    local source = vim.list_extend({ "> list", ">", "> $$" }, item)
+    local body = #source + 2
+    vim.list_extend(source, { ">     ```md", ">     > [literal](#draft)", ">     ```", "", "# Draft" })
+    local quoted = build(source)
+    local block = assert(quoted.code_blocks[1], "the item owns its fenced example")
+    assert_eq(block.source_lines, { "> [literal](#draft)" }, "the child's quote and Markdown link stay literal")
+    assert_eq(quoted.source_line_map[block.start_line + 1], body, "the code maps to its actual body")
+    assert_eq(quoted.lines[block.start_line + 1], "│     > [literal](#draft)", "the code stays at the item margin")
+    assert_eq(quoted.link_metadata, {}, "the code example has no active destination")
+  end
   c = build { "```lua", "$$", "1. first", "1. second", "```", "[r]: /x", "", "[r]" }
   assert_eq(c.code_blocks[1].source_lines, { "$$", "1. first", "1. second" }, "fenced code owns its math-looking text")
   assert_eq(c.lines[#c.lines], "r", "math-looking code cannot mask the following reference")

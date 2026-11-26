@@ -1948,6 +1948,8 @@ local function strip_container_indent(lines)
   local quote
   local empty_item
   local paragraph_column, table_column
+  -- Once a delimiter mismatches its header, the whole open paragraph stays prose.
+  local table_rejected
   local paragraph_item
   local paragraph_reference
   local in_root_code, in_math = false, false
@@ -1990,9 +1992,10 @@ local function strip_container_indent(lines)
     end
   end
 
-  local function table_header(header, delimiter, in_paragraph, cell_text)
-    local cells, alignments = markdown_table.parse_header(header, delimiter, in_paragraph, cell_text)
+  local function table_header(header, delimiter, in_paragraph, cell_text, lazy)
+    local cells, alignments, mismatched = markdown_table.parse_header(header, delimiter, in_paragraph, cell_text, lazy)
     if cells then return { cells = cells, alignments = alignments } end
+    return nil, mismatched
   end
 
   -- Definitions at the start of a paragraph can consume it entirely, leaving
@@ -2009,11 +2012,15 @@ local function strip_container_indent(lines)
     if not consumed[#sources] then return level end
   end
 
-  local function quoted_header(row, header, outer, owner, inner, in_paragraph)
+  local function quoted_header(row, header, outer, owner, inner, in_paragraph, lazy)
+    if in_paragraph and owner.table_rejected then return end
+    owner.table_rejected = nil
     local delimiter = lines[row + 1]
     if owner.fence or owner.html or owner.comment or not delimiter or not delimiter:find("-", 1, true) then return end
     local leaf = quoted_container_row(delimiter, outer, owner, inner)
-    return table_header(header, leaf, in_paragraph)
+    local parsed
+    parsed, owner.table_rejected = table_header(header, leaf, in_paragraph, nil, lazy)
+    return parsed
   end
 
   local function collect_quoted_table(row, header, parsed_header, outer, owner, inner)
@@ -2144,7 +2151,7 @@ local function strip_container_indent(lines)
         if quote.base > 0 then indents[i] = string.rep(" ", quote.base) end
         local inner = quote.items[#quote.items] or 0
         local header = strip_container_prefix(content, matched_base, column)
-        local parsed_header = quoted_header(i, header, quote.base, quote, inner, true)
+        local parsed_header = quoted_header(i, header, quote.base, quote, inner, true, true)
         if parsed_header then
           collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
         else
@@ -2254,12 +2261,21 @@ local function strip_container_indent(lines)
         -- container prefixes on the same line leave that spelling in the cell.
         local task = opens_item and not origin.list_prefixes and Markdown.task_marker(leaf) or nil
         local cell_text = task and leaf:sub(#task + 1)
-        if not underline and not table_body and next_line and #next_line:match "^ *" >= table_base then
-          origin.pipe_table_header = table_header(
-            leaf,
+        local in_paragraph = not opens_item and paragraph_column == table_base
+        if not in_paragraph then table_rejected = nil end
+        if
+          not table_rejected
+          and not underline
+          and not table_body
+          and next_line
+          and #next_line:match "^ *" >= table_base
+        then
+          origin.pipe_table_header, table_rejected = table_header(
+            lazy_item and strip_container_prefix(line, root_base) or leaf,
             next_line:sub(table_base + 1),
-            not opens_item and paragraph_column == table_base,
-            cell_text
+            in_paragraph,
+            cell_text,
+            lazy_item
           )
         end
         if origin.pipe_table_header then
@@ -2377,7 +2393,7 @@ local function strip_container_indent(lines)
     local missing_item = matched_base < item_column
     if quote.paragraph and not item_quote and quote_paragraph_line(content, column, missing_item, matched_base) then
       local header = strip_container_prefix(content, matched_base, column)
-      local parsed_header = quoted_header(i, header, base, quote, item_column, true)
+      local parsed_header = quoted_header(i, header, base, quote, item_column, true, missing_item)
       if parsed_header then
         collect_quoted_table(i, header, parsed_header, base, quote, item_column)
       else

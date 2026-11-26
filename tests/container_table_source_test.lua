@@ -162,6 +162,46 @@ local function separator_columns(content, src)
   return count
 end
 
+-- After an omitted container, a space before the first pipe is an empty
+-- header cell. A fully matched container strips optional indentation.
+for _, container in ipairs {
+  { "- Tasks", "", "  " },
+  { "> - Tasks", "> ", ">   " },
+  { "- - Tasks", "  ", "    " },
+  { "> > Tasks", "> ", "> > " },
+} do
+  local opening, partial_prefix, full_prefix = unpack(container)
+  for _, case in ipairs {
+    { partial_prefix .. "|A|B|", 2, { "A", "B" } },
+    { partial_prefix .. " |A|B|", 2 },
+    { partial_prefix .. " |A|B|", 3, { "", "A", "B" } },
+    { full_prefix .. " |A|B|", 2, { "A", "B" } },
+    { partial_prefix .. " A|B|", 2, { "A", "B" } },
+    { partial_prefix .. " |", 1, { "" } },
+    { partial_prefix .. " ||", 2, { "", "" } },
+  } do
+    local header, columns, expected = unpack(case)
+    local content = build {
+      opening,
+      header,
+      full_prefix .. "|" .. ("---|"):rep(columns),
+      full_prefix .. "[Keep](#inside)|[Note](#note)|[Extra](#unused)",
+    }
+    if expected and table.concat(expected) ~= "" then
+      eq(table_sources(content), { 2, 3, 4 }, "matching header, delimiter and body")
+      local display_rows = rows_at(content, 2)
+      local fields = vim.split(display_rows[#display_rows], "│", { plain = true })
+      eq(vim.tbl_map(vim.trim, vim.list_slice(fields, #fields - columns, #fields - 1)), expected, "header cells")
+    else
+      eq(table_sources(content), expected and { 4 } or {}, "only a matching empty header renders the body as a table")
+    end
+    local links = vim.tbl_map(function(link)
+      return link.url
+    end, content.link_metadata)
+    eq(links, vim.list_slice({ "#inside", "#note", "#unused" }, 1, expected and columns or 3), "visible link targets")
+  end
+end
+
 -- A quote on a new item's marker line cannot inherit the preceding item's
 -- open list, fence or HTML block, even at the same content column.
 for _, prefixes in ipairs {

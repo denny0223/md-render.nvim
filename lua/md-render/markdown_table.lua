@@ -20,13 +20,14 @@ local inline = require "md-render.inline"
 
 --- Split a table row into cell strings (trim leading/trailing whitespace)
 ---@param line string
+---@param lazy? boolean unmatched container prefixes leave the paragraph's leading whitespace in its first cell
 ---@return string[]|nil cells or nil if not a valid table row
-local function split_row(line)
+local function split_row(line, lazy)
   local inner = line:match "^%s*(.-)%s*$"
   if inner == "" then return nil end
   -- Outer pipes are optional. The scanner consumes a trailing pipe as the
   -- last cell's delimiter, while an escaped pipe remains cell content.
-  if inner:sub(1, 1) == "|" then inner = inner:sub(2) end
+  if inner:sub(1, 1) == "|" and (not lazy or line:sub(1, 1) == "|") then inner = inner:sub(2) end
   local cells = {}
   local pos = 1
   while pos <= #inner do
@@ -78,7 +79,7 @@ end
 
 --- A table ends at a blank line or another block, not an inline construct.
 ---@param line string
----@param in_paragraph? boolean complete type-7 HTML tags cannot interrupt an existing paragraph
+---@param in_paragraph? boolean a prospective header continues an open paragraph
 ---@return boolean
 function MarkdownTable.is_body_row(line, in_paragraph)
   local indent, text = line:match "^([ \t]*)(.*)$"
@@ -87,8 +88,9 @@ function MarkdownTable.is_body_row(line, in_paragraph)
   if fence_mod.indent_columns(indent) >= 4 then return in_paragraph or false end
   -- The owner has already ruled out a heading when this is paragraph text.
   if in_paragraph and require("md-render.markdown").parse_setext_underline(line) then return true end
-  -- A lone outer pipe has no cell. Two pipes delimit an empty cell.
-  if text:sub(1, 1) == "|" then return text:find("%S", 2) ~= nil end
+  -- A lone pipe ends a table body. A paragraph header can have an empty
+  -- first cell before that pipe if its leading whitespace was retained.
+  if text:sub(1, 1) == "|" then return in_paragraph or text:find("%S", 2) ~= nil end
   if fence_mod.opening(line) then return false end
   -- Images, autolinks and inline HTML remain cell content. Complete HTML
   -- tags on their own line and block tags still end the table.
@@ -115,16 +117,18 @@ end
 ---@param separator? string
 ---@param in_paragraph? boolean whether the header is a continuation of an open paragraph
 ---@param cell_text? string header content after a task marker owned by the list
+---@param lazy? boolean the owner accepted the header despite an omitted container prefix
 ---@return string[]? cells
 ---@return string[]? alignments
-function MarkdownTable.parse_header(header, separator, in_paragraph, cell_text)
+---@return boolean? mismatched a valid delimiter has a different cell count
+function MarkdownTable.parse_header(header, separator, in_paragraph, cell_text, lazy)
   -- Plain dashes retain Setext-heading precedence, even after a piped header.
   if not separator or separator:match "^%s*%-+%s*$" then return nil end
   if not MarkdownTable.is_body_row(separator) then return nil end
   local alignments = parse_separator(separator)
   if not alignments or not MarkdownTable.is_body_row(header, in_paragraph) then return nil end
-  local cells = split_row(cell_text or header)
-  if not cells or #cells ~= #alignments then return nil end
+  local cells = split_row(cell_text or header, lazy)
+  if not cells or #cells ~= #alignments then return nil, nil, true end
   return cells, alignments
 end
 

@@ -150,6 +150,43 @@ test("GFM 204 and 205: missing cells, excess cells and header-only tables", func
   end
 end)
 
+test("a mismatched delimiter keeps later rows in the same paragraph", function()
+  for _, prefix in ipairs { { "", "" }, { "> ", "> " }, { "- ", "  " }, { "> - ", ">   " } } do
+    for _, later in ipairs { {}, { "More notes", "A | B" } } do
+      local source = { prefix[1] .. "prose", prefix[2] .. "---|---" }
+      for _, line in ipairs(later) do
+        source[#source + 1] = prefix[2] .. line
+      end
+      vim.list_extend(source, { prefix[2] .. "-|-", prefix[2] .. "X|Y|[Extra](#extra)", "", "# Extra" })
+      local content = build(source)
+      eq(content.table_lines, {}, "a second delimiter cannot reopen the paragraph as a table")
+      local link = assert(content.link_metadata[1])
+      eq(content.lines[link.line + 1]:sub(link.col_start + 1, link.col_end), "Extra", "the third field remains visible")
+      eq({ link.url, content.source_line_map[content.heading_anchors.extra + 1] }, { "#extra", #source }, "link target")
+    end
+  end
+end)
+
+test("a delimiter-looking header can start a new table", function()
+  for _, case in ipairs {
+    { { "---|---", "-|-" }, 1 },
+    { { "prose", "---|---", "", "---|---", "-|-" }, 4 },
+    { { "prose", "---|---", "# New section", "A|B", "-|-" }, 4 },
+    { { "prose", "---|text", "-|-" }, 2 },
+    { { "A|B", "---|---", "-|-" }, 1 },
+  } do
+    local source, first = unpack(case)
+    source[#source + 1] = "X|Y|[Extra](#extra)"
+    local content = build(source)
+    local rows = {}
+    for row, src in ipairs(content.source_line_map) do
+      if content.table_lines[row - 1] then rows[#rows + 1] = src end
+    end
+    eq(rows, vim.fn.range(first, #source), "the table owns its header, delimiter and body")
+    eq(content.link_metadata, {}, "the real two-column table excludes the third field")
+  end
+end)
+
 test("single-column delimiters retain Setext precedence", function()
   eq(Table.parse { "heading", "---" }, nil, "plain dashes remain a Setext underline")
   eq(Table.parse { "A | B", "    - | -" }, nil, "indented delimiter cannot open a table")

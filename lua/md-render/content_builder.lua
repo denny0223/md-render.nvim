@@ -589,16 +589,14 @@ local markdown_table = require "md-render.markdown_table"
 ---@param parsed MdRender.MarkdownTable.ParsedTable
 ---@param layout? { quote_col?: integer, alert_hl?: string, max_rows: integer } Quote-prefix byte offset, optional alert highlight and remaining rows.
 local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_row_source, layout)
-  if layout and layout.max_rows <= 0 then return end
   local lines, per_line_hls, per_line_links, tbl_image_placements, src_offsets, dynamic_media =
-    markdown_table.render(parsed, indent, max_width, buf_dir)
+    markdown_table.render(parsed, indent, max_width, buf_dir, layout and layout.max_rows)
   record_media_support(self, dynamic_media)
   local base_line = #self.lines
   -- Each pipe-table offset is relative to the header's physical source row.
   -- Text wraps and image placeholders can share the same offset.
   local saved_src_line = self._current_source_line
-  local count = math.min(#lines, layout and layout.max_rows or #lines)
-  for i = 1, count do
+  for i = 1, #lines do
     if per_row_source and src_offsets and src_offsets[i] then
       self._current_source_line = saved_src_line + src_offsets[i]
     end
@@ -626,23 +624,21 @@ local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_ro
   -- Register image placements from table cells (inline within table borders)
   if tbl_image_placements then
     for _, p in ipairs(tbl_image_placements) do
-      if p.line_offset + p.rows <= count then
-        table.insert(self.image_placements, {
-          path = p.resolved,
-          display_name = p.display_name,
-          line = base_line + p.line_offset,
-          col = p.col,
-          rows = p.rows,
-          cols = p.cols,
-          cell_col = p.cell_col,
-          cell_cols = p.cell_cols,
-          label_rows = p.label_rows,
-          src_url = p.src_url,
-          img_w = p.img_w,
-          img_h = p.img_h,
-          video = p.video,
-        })
-      end
+      table.insert(self.image_placements, {
+        path = p.resolved,
+        display_name = p.display_name,
+        line = base_line + p.line_offset,
+        col = p.col,
+        rows = p.rows,
+        cols = p.cols,
+        cell_col = p.cell_col,
+        cell_cols = p.cell_cols,
+        label_rows = p.label_rows,
+        src_url = p.src_url,
+        img_w = p.img_w,
+        img_h = p.img_h,
+        video = p.video,
+      })
     end
   end
 end
@@ -3996,34 +3992,36 @@ function ContentBuilder:render_document(lines, opts)
           lines_shown = lines_shown + 1
         end
       end
-      local before = #self.lines
-      local prefix = quote_display_prefix(origin) or string.rep("│ ", quote_depth)
-      local parsed = markdown_table.parse(
-        origin.pipe_table,
-        repo_base_url,
-        autolinks,
-        ref_links,
-        nil,
-        footnote_map,
-        origin.pipe_table_header
-      )
-      -- The table renderer measures the full prefix itself. Only the details
-      -- bar is deferred; reserve its display width before placing cells.
-      add_parsed_table(
-        self,
-        parsed,
-        indent .. prefix,
-        math.max(1, base_table_max_width - (self._details_prefix_width or 0)),
-        buf_dir,
-        true,
-        {
-          quote_col = quote_depth > 0 and #indent or nil,
-          alert_hl = current_alert_type and alert_highlight(current_alert_type),
-          max_rows = math.max(0, max_lines - lines_shown),
-        }
-      )
-      if in_details then apply_details_body_prefix(before, #self.lines) end
-      lines_shown = lines_shown + #self.lines - before
+      if lines_shown < max_lines then
+        local before = #self.lines
+        local prefix = quote_display_prefix(origin) or string.rep("│ ", quote_depth)
+        local parsed = markdown_table.parse(
+          origin.pipe_table,
+          repo_base_url,
+          autolinks,
+          ref_links,
+          nil,
+          footnote_map,
+          origin.pipe_table_header
+        )
+        -- The table renderer measures the full prefix itself. Only the details
+        -- bar is deferred; reserve its display width before placing cells.
+        add_parsed_table(
+          self,
+          parsed,
+          indent .. prefix,
+          math.max(1, base_table_max_width - (self._details_prefix_width or 0)),
+          buf_dir,
+          true,
+          {
+            quote_col = quote_depth > 0 and #indent or nil,
+            alert_hl = current_alert_type and alert_highlight(current_alert_type),
+            max_rows = max_lines - lines_shown,
+          }
+        )
+        if in_details then apply_details_body_prefix(before, #self.lines) end
+        lines_shown = lines_shown + #self.lines - before
+      end
       after_root_table = root_spacing
       prev_was_heading, prev_was_hr, prev_rendered_blank, prev_list_marker_type = false, false, false, nil
       if lines_shown >= max_lines then

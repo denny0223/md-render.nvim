@@ -281,13 +281,16 @@ end
 ---@param indent string
 ---@param max_width? integer Maximum display width (default: no limit)
 ---@param buf_dir? string Directory for resolving relative images
+---@param max_rows? integer Maximum number of display rows (default: no limit)
 ---@return string[] lines
 ---@return MdRender.Highlight.Group[][] per_line_highlights
 ---@return MdRender.Markdown.Link[][] per_line_links
 ---@return table[] image_placements
 ---@return integer[] per_line_source_offsets 0-based offset into the original table source rows for each output line: 0=header, 1=separator, 2+N=Nth data row
 ---@return boolean? dynamic_media graphics support when media layout consulted it
-function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
+function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows)
+  max_rows = max_rows or math.huge
+  if max_rows <= 0 then return {}, {}, {}, {}, {} end
   local out_lines = {}
   local out_highlights = {}
   local out_links = {}
@@ -353,21 +356,6 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
     return nil, nil, nil
   end
 
-  -- Collect raw cell texts for image detection
-  local raw_rows = {}
-  for i = 3, #(parsed_table._raw_lines or {}) do
-    local cells = split_row(parsed_table._raw_lines[i])
-    if cells then
-      local row = {}
-      for col = 1, #parsed_table.alignments do
-        local cell_text = cells[col] or ""
-        cell_text = cell_text:match "^%s*(.-)%s*$"
-        table.insert(row, cell_text)
-      end
-      table.insert(raw_rows, row)
-    end
-  end
-
   -- Pre-detect images and calculate display sizes for column width fitting
   local dynamic_media
   local row_images_cache = {} -- row_idx -> col -> {alt, url, resolved, src_url, img_w, img_h}
@@ -386,9 +374,11 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
       local initial_max_per_col = math.max(1, math.floor(total_budget / num_cols))
 
       for row_idx, row in ipairs(parsed_table.rows) do
-        if #raw_rows >= row_idx then
+        local raw_line = parsed_table._raw_lines and parsed_table._raw_lines[row_idx + 2]
+        local cells = raw_line and split_row(raw_line)
+        if cells then
           for col = 1, num_cols do
-            local raw = raw_rows[row_idx][col]
+            local raw = cells[col]
             if raw then
               local alt, url, is_video, href = cell_image(row[col], raw)
               if alt and url and url ~= "" and not image_mod.is_badge_url(url) then
@@ -459,35 +449,37 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
     end
   end
 
-  -- Reserve up to four cells (two wide glyphs), plus any wider kinsoku
-  -- groups, even when the window is narrower than the table's minimum width.
-  local min_widths = {}
-  for col = 1, num_cols do
-    local minimum = math.min(4, math.max(1, col_widths[col]))
-    local function measure(cell)
-      for _, part in ipairs(wrap_cell_text(cell.text, 2)) do
-        minimum = math.max(minimum, vim.api.nvim_strwidth(part.text))
-      end
-    end
-    measure(parsed_table.headers[col])
-    for _, row in ipairs(parsed_table.rows) do
-      measure(row[col])
-    end
-    min_widths[col] = minimum
-    col_widths[col] = math.max(col_widths[col], minimum, col_image_widths[col] or 0)
+  local total, upper = 0, 0
+  for col, width in ipairs(col_widths) do
+    width = math.max(1, width, col_image_widths[col] or 0)
+    col_widths[col] = width
+    total = total + width
+    upper = math.max(upper, width)
   end
 
   -- Cap the widest columns first: short numeric/status columns keep their
   -- natural widths, and long prose shares the remaining space.
-  if max_width then
-    local overhead = vim.api.nvim_strwidth(indent) + num_cols * (sep_width + 2) + sep_width
-    local minimum, total, upper = 0, 0, 0
-    for col, width in ipairs(col_widths) do
-      minimum = minimum + min_widths[col]
-      total = total + width
-      upper = math.max(upper, width)
+  local overhead = vim.api.nvim_strwidth(indent) + num_cols * (sep_width + 2) + sep_width
+  local budget = max_width and max_width - overhead
+  if budget and total > budget then
+    -- The narrowest legal column may be set by a kinsoku group on a hidden row.
+    local min_widths, minimum = {}, 0
+    for col, width in ipairs(parsed_table.col_widths) do
+      local floor = math.min(4, math.max(1, width))
+      if width > floor then
+        local function measure(cell)
+          for _, part in ipairs(wrap_cell_text(cell.text, 2)) do
+            floor = math.max(floor, vim.api.nvim_strwidth(part.text))
+          end
+        end
+        measure(parsed_table.headers[col])
+        for _, row in ipairs(parsed_table.rows) do
+          measure(row[col])
+        end
+      end
+      min_widths[col], minimum = floor, minimum + floor
     end
-    local budget = math.max(minimum, max_width - overhead)
+    budget = math.max(minimum, budget)
     if total > budget then
       local lower = 0
       while lower < upper do
@@ -540,7 +532,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
     local all_hls = {}
     local all_lnks = {}
 
-    for wrap_idx = 1, max_wrap_lines do
+    for wrap_idx = 1, math.min(max_wrap_lines, max_rows - #out_lines) do
       local parts = {}
       local hls = {}
       local lnks = {}
@@ -658,11 +650,13 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
       table.insert(out_source_offsets, 0) -- header row
     end
 
-    local s_line, s_hls = build_separator()
-    table.insert(out_lines, s_line)
-    table.insert(out_highlights, s_hls)
-    table.insert(out_links, {})
-    table.insert(out_source_offsets, 1) -- separator row
+    if #out_lines < max_rows then
+      local s_line, s_hls = build_separator()
+      table.insert(out_lines, s_line)
+      table.insert(out_highlights, s_hls)
+      table.insert(out_links, {})
+      table.insert(out_source_offsets, 1) -- separator row
+    end
   end
 
   --- Build an empty row line with borders only (for image placeholder rows)
@@ -695,6 +689,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
 
   -- Data rows
   for row_idx, row in ipairs(parsed_table.rows) do
+    if #out_lines >= max_rows then break end
     -- Use pre-detected image info from cache
     local cached = row_images_cache[row_idx]
     local row_has_images = cached ~= nil
@@ -791,7 +786,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
 
       -- Add placeholder rows for images
       local img_start_line_idx = #out_lines -- 0-indexed line where images start
-      for _ = 1, max_img_rows do
+      for _ = 1, math.min(max_img_rows, max_rows - #out_lines) do
         local empty_line, empty_hls = build_empty_row()
         table.insert(out_lines, empty_line)
         table.insert(out_highlights, empty_hls)
@@ -802,7 +797,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
       -- Record image placements (positions relative to table start)
       for col = 1, num_cols do
         local img = row_images[col]
-        if not img then goto continue_image_placement end
+        if not img or img_start_line_idx + img.display_rows > #out_lines then goto continue_image_placement end
         -- Calculate the display column offset of this column's content area
         -- (put_image uses display columns, not byte offsets)
         local col_display_offset = vim.api.nvim_strwidth(indent)
@@ -840,7 +835,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
       end
 
       -- Add separator after image row (but not after the last row)
-      if row_idx < #parsed_table.rows then
+      if #out_lines < max_rows and row_idx < #parsed_table.rows then
         local sep_line, sep_hls = build_separator()
         table.insert(out_lines, sep_line)
         table.insert(out_highlights, sep_hls)
@@ -858,7 +853,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir)
         table.insert(out_links, r_links_list[i])
         table.insert(out_source_offsets, 1 + row_idx)
       end
-      if row_idx < #parsed_table.rows and #r_lines > 1 then
+      if #out_lines < max_rows and row_idx < #parsed_table.rows and #r_lines > 1 then
         local sep_line, sep_hls = build_separator()
         table.insert(out_lines, sep_line)
         table.insert(out_highlights, sep_hls)

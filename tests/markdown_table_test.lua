@@ -555,6 +555,58 @@ test("tables preserve complete headers, cells and glyphs at every width", functi
   end
 end)
 
+test("a row limit retains full-table widths without laying out hidden cells", function()
+  local source = {
+    "| ID | Status |",
+    "| --- | --- |",
+    "| 1 | [read the migration guide](/guide)[^n] |",
+    "| longest-id | 漢。。。。。。 |",
+  }
+  for _, width in ipairs { 14, 80 } do
+    local parsed = assert(Table.parse(source, nil, nil, nil, nil, { n = 1 }))
+    local full = { Table.render(parsed, "", width) }
+    eq(vim.api.nvim_strwidth(full[1][1]), width == 14 and 25 or 42, "the hidden row contributes to column widths")
+    local hidden_start = vim.fn.index(full[5], 3) + 1
+    assert(hidden_start > 3, "the hidden row follows the linked body row")
+    -- Sizing may read this cell's text, but emitting its highlights or links would exceed the budget.
+    parsed.rows[2][1] = setmetatable({ text = parsed.rows[2][1].text }, {
+      __index = function(_, key)
+        error("laid out hidden " .. key)
+      end,
+    })
+    for _, limit in ipairs { 0, 1, 3, hidden_start - 1 } do
+      local limited = { Table.render(parsed, "", width, nil, limit) }
+      for _, field in ipairs { 1, 2, 3, 5 } do
+        eq(limited[field], vim.list_slice(full[field], 1, limit), "visible text, styles, links and source offsets")
+      end
+    end
+  end
+end)
+
+test("a truncated image row exposes a placement only when it fits", function()
+  local image = require "md-render.image"
+  local supports, size = image.supports_kitty, image._test_cell_size
+  image.supports_kitty = function()
+    return true
+  end
+  image._test_cell_size = { cell_w = 1, cell_h = 1 }
+  local ok, err = pcall(function()
+    local parsed = assert(Table.parse { "| Media |", "| --- |", "| ![img](test_4x4.png) |", "| next |" })
+    local dir = vim.fn.getcwd() .. "/tests/fixtures"
+    local full = { Table.render(parsed, "", 24, dir) }
+    local placement = assert(full[4][1])
+    local last = placement.line_offset + placement.rows
+    for _, limit in ipairs { last - 1, last } do
+      local limited = { Table.render(parsed, "", 24, dir, limit) }
+      eq(limited[1], vim.list_slice(full[1], 1, limit), "visible image labels and placeholder rows")
+      eq(limited[4], limit == last and { placement } or {}, "complete image placement")
+      eq(limited[5], vim.list_slice(full[5], 1, limit), "physical source of visible placeholders")
+    end
+  end)
+  image.supports_kitty, image._test_cell_size = supports, size
+  assert(ok, err)
+end)
+
 test("single-line and multiline HTML wrap identically without expandable regions", function()
   local source = {
     "<table>",

@@ -2169,6 +2169,7 @@ local function strip_container_indent(lines)
           collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
         else
           origin.continuation_depth = quote.depth
+          origin.indented_lazy = header:match "^[ \t]" ~= nil
           origin.paragraph_content = list_paragraph_content(header, matched_base, column)
         end
         goto next_source
@@ -2221,6 +2222,9 @@ local function strip_container_indent(lines)
           and #item_cols > 0
           and root_ws < paragraph_column
           and quote_paragraph_line(line, 0, true, root_base)
+        if lazy_item then
+          origin.continuation_depth, origin.indented_lazy = 0, root_ws > root_base
+        end
         if not lazy_item then
           local _
           base, col, _, item_content = list_container_column(line, item_cols, nil, paragraph_column)
@@ -2412,6 +2416,7 @@ local function strip_container_indent(lines)
         collect_quoted_table(i, header, parsed_header, base, quote, item_column)
       else
         origin.continuation_depth = depth
+        if missing_item then origin.indented_lazy = header:match "^[ \t]" ~= nil end
         origin.paragraph_content = list_paragraph_content(header, matched_base, column)
         origin.ancestor_prefix = quote.ancestor_prefix
         origin.list_column = quote.child_base

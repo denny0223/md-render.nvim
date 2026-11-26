@@ -527,6 +527,45 @@ test("reference paragraphs and multiline definitions stay in their source contai
   eq(link_texts(read(inside .. '[guide]: #guide "start', shifted .. 'end"')), link, "a title stays in its item")
 end)
 
+test("only indentation left by a missing container keeps a new reference in the paragraph", function()
+  local function check(source, publish)
+    local candidate = #source
+    local usage = candidate + 2
+    vim.list_extend(source, { "", "Use [production] and [recovery].", "", "[recovery]: /production" })
+    local content = build(source)
+    local target = publish and "/staging" or "/production"
+    local expected = { { "production", "/live", usage }, { "recovery", target, usage } }
+    if not publish then table.insert(expected, 1, { "recovery", target, candidate }) end
+    eq(link_texts(content), expected, "the first effective target and the visible candidate keep their sources")
+  end
+  for _, case in ipairs {
+    { "> ", true }, -- Both the item margin and the inner quote are omitted.
+    { ">   ", true }, -- The item margin consumes all of the remaining whitespace.
+    { ">    ", false }, -- One literal space remains before the new label.
+    { ">     ", false },
+    { ">\t  ", false },
+    { ">   >       ", true }, -- An explicit marker continues the same paragraph.
+  } do
+    check({ "> - Documents", ">   > [production]: /live", case[1] .. "[recovery]: /staging" }, case[2])
+  end
+  check({ "> - Documents", ">   > [production]: /live", ">   >", ">     [recovery]: /staging" }, true)
+  check({ "- [production]: /live", " [recovery]: /staging" }, false)
+  check({ "- [production]: /live", "      [recovery]: /staging" }, true)
+  local continued = build { "123456) [r]: /live", "    Restore", "[s]: /staging", "", "[s]", "", "[s]: /production" }
+  eq(link_texts(continued), { { "s", "/production", 2 }, { "s", "/production", 5 } }, "the lazy paragraph stays open")
+end)
+
+test("an indented lazy line may finish a reference label, destination or title", function()
+  for _, parts in ipairs {
+    { "[deploy", "guide]: /live" },
+    { "[deploy guide]:", "/live" },
+    { '[deploy guide]: /live "release', 'notes"' },
+  } do
+    local content = build { "> - Documents", ">   > " .. parts[1], ">     " .. parts[2], "", "[deploy guide]" }
+    eq(link_texts(content), { { "deploy guide", "/live", 5 } }, "the open definition can consume its continuation")
+  end
+end)
+
 test("nested list paragraphs keep definition-looking continuations visible", function()
   for _, case in ipairs {
     { { "- Parent", "  - - History", "[R]: #old" }, 2 },

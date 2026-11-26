@@ -544,6 +544,45 @@ test("nested list paragraphs keep definition-looking continuations visible", fun
   end
 end)
 
+test("a quoted parent paragraph after a nested table keeps its reference-looking continuation", function()
+  for _, marker in ipairs { "", "> " } do
+    local source = {
+      "> - 1. H|B",
+      ">      -|-",
+      ">     Parent notes",
+      marker .. "[r]: #local",
+      "",
+      "[Go][r]",
+      "",
+      "[r]: #global",
+    }
+    local content = build(source)
+    local table_sources = {}
+    for row, src in ipairs(content.source_line_map) do
+      if content.table_lines[row - 1] then table_sources[#table_sources + 1] = src end
+    end
+    eq(table_sources, { 1, 2 }, "the nested table ends before the parent paragraph")
+    assert(table.concat(content.lines, "\n"):find("Parent notes r: #local", 1, true), "both rows form one paragraph")
+    eq(link_texts(content), { { "r", "#global", 3 }, { "Go", "#global", 6 } }, "the paragraph cannot publish a target")
+    table.insert(source, 4, "")
+    eq(link_texts(build(source)), { { "Go", "#local", 7 } }, "a blank lets the first definition own the target")
+  end
+end)
+
+test("definitions at a parent item paragraph start use its actual content column", function()
+  -- Each tab occupies two columns after the parent item's two structural spaces.
+  local content = build {
+    "  > - 1. H|B",
+    "  >      -|-",
+    "  >   \t[first]: #one",
+    "  >   \t[second]:",
+    "  >   \t#two",
+    "",
+    "[first] [second]",
+  }
+  eq(link_texts(content), { { "first", "#one", 7 }, { "second", "#two", 7 } }, "both definitions belong to the item")
+end)
+
 test("blank, indented-code and new-item boundaries allow the first valid definition", function()
   for _, source in ipairs {
     { "- Parent", "  - - History", "", "[R]: #old" },

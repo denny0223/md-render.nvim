@@ -2564,7 +2564,10 @@ local function reference_content(line, origin)
   if origin and origin.setext_level then return "", #origin.quote_columns, false end
   -- The source parser already removed every enclosing list and quote.
   -- An empty masked row must still separate definitions across opaque blocks.
-  if origin and origin.list_content and line ~= "" then return origin.list_content, #origin.quote_columns, true end
+  if origin and line ~= "" then
+    local content = origin.list_content or origin.paragraph_content
+    if content then return content, #origin.quote_columns, origin.list_content ~= nil end
+  end
   local depth, column = 0, 0
   while depth < inline.MAX_NESTING do
     local prefix, gap, content = line:match "^( ? ? ?>)([ \t]?)(.*)$"

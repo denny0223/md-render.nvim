@@ -1916,6 +1916,12 @@ local function quote_paragraph_line(line, column, missing_marker, container)
   return not is_block_start(line, true)
 end
 
+-- Keep the accepted paragraph leaf for later block parsing. A quoted item's
+-- physical margin is still present in the display line and may include tabs.
+local function list_paragraph_content(content, base, column)
+  if base > 0 then return expand_leading_tabs(content, column + base) end
+end
+
 --- Move the content of a block container to column 0 and report the indent
 --- that was taken off each line.
 ---
@@ -2163,6 +2169,7 @@ local function strip_container_indent(lines)
           collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
         else
           origin.continuation_depth = quote.depth
+          origin.paragraph_content = list_paragraph_content(header, matched_base, column)
         end
         goto next_source
       end
@@ -2405,6 +2412,7 @@ local function strip_container_indent(lines)
         collect_quoted_table(i, header, parsed_header, base, quote, item_column)
       else
         origin.continuation_depth = depth
+        origin.paragraph_content = list_paragraph_content(header, matched_base, column)
         origin.ancestor_prefix = quote.ancestor_prefix
         origin.list_column = quote.child_base
       end
@@ -2556,6 +2564,9 @@ local function strip_container_indent(lines)
         expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
         not col and was_paragraph
       )
+    if quote.paragraph and not col then
+      origin.paragraph_content = list_paragraph_content(paragraph_leaf, local_base, column)
+    end
     if quote.paragraph and (col or not was_paragraph) then
       quote.paragraph_reference = paragraph_leaf:match "^[ \t]*%[" and i or nil
     end
@@ -2828,7 +2839,8 @@ local function join_paragraph_continuations(
       local starts_list_item = not in_code and list_bases[src] ~= nil and is_list_item(line)
       local empty_list_item = starts_list_item and select(4, Markdown.list_marker_type(line)):match "^[ \t]*$"
       local in_paragraph = #para > 0 or (is_list_item(line) and list_bases[src] == nil and not line:match "^    ")
-      local block_line = quote_prefix and strip_container_prefix(line, base, column) or line
+      local block_line = quote_prefix and (line_origin.paragraph_content or strip_container_prefix(line, base, column))
+        or line
 
       if
         in_code

@@ -1902,8 +1902,8 @@ local function quote_paragraph_line(line, column, missing_marker, container)
   if fence_mod.opening(line, column) or line:match "^ *[%-%*%+]%s*$" or (empty_number and #empty_number <= 9) then
     return false
   end
-  -- Reuse the table leaf recognizer for inline HTML, images and autolinks.
-  if line:match "^ *[<!]" then return markdown_table.is_body_row(line, true) end
+  -- A complete type-7 tag can open in the parent after a missing quote marker or list indent.
+  if line:match "^ *[<!]" then return markdown_table.is_body_row(line, not missing_marker) end
   -- An omitted quote marker makes a possible underline paragraph text, never a heading.
   if missing_marker and Markdown.parse_setext_underline(line) and not is_thematic_break(line) then return true end
   return not is_block_start(line, true)
@@ -2467,10 +2467,10 @@ local function strip_container_indent(lines)
     quote.empty_item = col and leaf:match "^[ \t]*$" and col or nil
     local paragraph_leaf = col and leaf or strip_container_prefix(leaf, local_base, column)
     local was_paragraph = quote.paragraph
+    local in_paragraph = was_paragraph and not missing_item and not col
     local table_base = col or local_base
     local leaf_indent = fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + table_base)
-    local html_kind = not quote.fence
-      and html_block.start(paragraph_leaf, quote.paragraph and not col, column + table_base)
+    local html_kind = not quote.fence and html_block.start(paragraph_leaf, in_paragraph, column + table_base)
     if html_kind then
       origin.html = i
       quote.paragraph = false
@@ -2492,7 +2492,6 @@ local function strip_container_indent(lines)
     if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
       origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
     end
-    local in_paragraph = was_paragraph and not missing_item and not col
     local underline = in_paragraph and paragraph_underline(paragraph_leaf, quote.paragraph_reference, i - 1)
     local parsed_header = not underline and quoted_header(i, paragraph_leaf, base, quote, table_base, in_paragraph)
     if parsed_header then

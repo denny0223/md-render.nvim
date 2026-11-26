@@ -453,6 +453,34 @@ do
 end
 
 -- Paragraph context: types 1–6 interrupt; type 7 and invalid tags stay inline.
+for _, case in ipairs {
+  { "> Parent", "<span>", "- > ", "#new" },
+  { "> Parent", "> <span>", "- > ", "#old" },
+  { "> Parent", "<span>x</span>", "- > ", "#old" },
+  { "> Parent", "<https://example.test>", "- > ", "#old" },
+  { "> > Parent", "> <span>", "> - > ", "#new" },
+  { "> 10) Parent", ">   <span>", ">   - > ", "#new" },
+  { "> 10) Parent", ">     <span>", ">     - > ", "#old" },
+} do
+  local c = build {
+    case[1],
+    case[2],
+    case[3] .. "[R]: #old",
+    "",
+    "[Use][R]",
+    "",
+    "[R]: #new",
+    "",
+    "# Old",
+    "# New",
+  }
+  local url
+  for _, link in ipairs(c.link_metadata) do
+    if c.source_line_map[link.line + 1] == 5 then url = link.url end
+  end
+  eq(url, case[4], "only definitions outside the raw HTML owner resolve")
+  eq(c.source_line_map[Links.anchor_row(url, c) + 1], url == "#old" and 9 or 10, "the use points to its heading")
+end
 for _, opening in ipairs { "<pre>", "<!--", "<?x", "<!doctype", "<![CDATA[", "<div>", "<search>" } do
   local c = build { "before", opening, "*owned*" }
   eq(c.lines[1], "before", "interrupting HTML starts after a paragraph " .. opening)

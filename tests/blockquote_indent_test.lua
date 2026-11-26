@@ -218,13 +218,14 @@ for _, delimiter in ipairs { ".", ")" } do
   end
 end
 
--- A complete type-7 HTML tag cannot interrupt an open paragraph, including lazy rows.
+-- A type-7 tag stays inline in a marked quote paragraph and opens raw HTML after the quote ends.
 for _, tag in ipairs { "<span>", "</span>", '<span class="note">', "<custom-tag>" } do
-  for _, marker in ipairs { "> ", "" } do
-    local c = build { "> first", marker .. tag, "last" }
-    assert_eq(c.lines, { "│ first " .. tag .. " last" }, "inline HTML preserves lazy quote ownership")
-    assert_eq(c.source_line_map, { 1 }, "inline HTML remains in one source paragraph")
-  end
+  local c = build { "> first", "> " .. tag, "last" }
+  assert_eq(c.lines, { "│ first " .. tag .. " last" }, "inline HTML preserves the marked paragraph")
+  assert_eq(c.source_line_map, { 1 }, "inline HTML remains in one source paragraph")
+  c = build { "> first", tag, "*last*" }
+  assert_eq(c.lines[#c.lines], "*last*", "raw HTML at the parent keeps the following Markdown literal")
+  assert_eq(c.source_line_map[#c.lines], 3, "the raw body keeps its physical row")
 end
 do
   local c = build { "> > first", "> > <span>", "last" }

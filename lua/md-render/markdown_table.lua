@@ -109,15 +109,16 @@ end
 ---@param header string
 ---@param separator? string
 ---@param in_paragraph? boolean whether the header is a continuation of an open paragraph
+---@param cell_text? string header content after a task marker owned by the list
 ---@return string[]? cells
 ---@return string[]? alignments
-function MarkdownTable.parse_header(header, separator, in_paragraph)
+function MarkdownTable.parse_header(header, separator, in_paragraph, cell_text)
   -- Plain dashes retain Setext-heading precedence, even after a piped header.
   if not separator or separator:match "^%s*%-+%s*$" then return nil end
   if not MarkdownTable.is_body_row(separator) then return nil end
   local alignments = parse_separator(separator)
   if not alignments or not MarkdownTable.is_body_row(header, in_paragraph) then return nil end
-  local cells = split_row(header)
+  local cells = split_row(cell_text or header)
   if not cells or #cells ~= #alignments then return nil end
   return cells, alignments
 end

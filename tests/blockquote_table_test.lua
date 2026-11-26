@@ -174,6 +174,57 @@ with_split({
   end
 end)
 
+-- On a task item the checkbox and the first header cell share a source
+-- line. Only the real cell link should receive a URL extmark.
+for _, state in ipairs { "x", "X", " ", "-" } do
+  with_split({
+    "1. [" .. state .. "] [Release](#release) | Owner",
+    "   ---|---",
+    "   v2 | Ada",
+    "",
+    "[x]: #archive",
+    "",
+    "# Release",
+    "# Archive",
+  }, function(s)
+    local marker = s:source_to_rendered(1)
+    local checkbox = require("md-render.icons").get_checkbox_icon(state)
+    local byte = assert(s.content.lines[marker]:find(checkbox, 1, true)) - 1
+    eq(links.at(s.buf, s.ns, marker - 1, byte), nil, "the checkbox has no link")
+    local header = marker + 1
+    eq(s.content.source_line_map[header], 1, "header and checkbox share their source")
+    eq(s.content.table_lines[header - 1], true, "task content opens a table")
+    byte = assert(s.content.lines[header]:find("Release", 1, true)) - 1
+    eq(#s.content.link_metadata, 1, "only Release has a link")
+    eq(enter(s, header, byte), 7, "header link opens the release")
+  end)
+end
+
+-- Stripping a checkbox can turn the following pipe into the outer border.
+-- The remaining cell count still decides whether this is a table.
+for _, case in ipairs { { "|---|", true }, { "---|---", false } } do
+  with_split({ "- [x] | Owner", "  " .. case[1] }, function(s)
+    eq(next(s.content.table_lines) ~= nil, case[2], "one header cell remains after the checkbox")
+    assert(s.content.lines[1]:find(require("md-render.icons").get_checkbox_icon "x", 1, true))
+  end)
+end
+
+-- An earlier marker on the same physical line leaves [x] in the header.
+for _, container in ipairs { { "- - ", "    " }, { "> - ", ">   " } } do
+  with_split({
+    container[1] .. "[x] Release | Owner",
+    container[2] .. "---|---",
+    "",
+    "[x]: #archive",
+    "",
+    "# Archive",
+  }, function(s)
+    local link = assert(s.content.link_metadata[1])
+    eq(s.content.table_lines[link.line], true, "the first cell owns the reference")
+    eq(enter(s, link.line + 1, link.col_start), 6, "the cell reference still opens Archive")
+  end)
+end
+
 local png = vim.fn.getcwd() .. "/tests/fixtures/test_4x4.png"
 with_split({
   "<details open>",

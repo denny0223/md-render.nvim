@@ -1950,8 +1950,8 @@ local function strip_container_indent(lines)
     end
   end
 
-  local function table_header(header, delimiter, in_paragraph)
-    local cells, alignments = markdown_table.parse_header(header, delimiter, in_paragraph)
+  local function table_header(header, delimiter, in_paragraph, cell_text)
+    local cells, alignments = markdown_table.parse_header(header, delimiter, in_paragraph, cell_text)
     if cells then return { cells = cells, alignments = alignments } end
   end
 
@@ -2194,19 +2194,29 @@ local function strip_container_indent(lines)
         end
         local table_base = lazy_item and paragraph_column or leaf_column
         local table_body = not opens_item and table_column == leaf_column and markdown_table.is_body_row(leaf)
+        -- A task on the first physical list marker owns its checkbox. Other
+        -- container prefixes on the same line leave that spelling in the cell.
+        local task = opens_item and not origin.list_prefixes and Markdown.task_marker(leaf) or nil
+        local cell_text = task and leaf:sub(#task + 1)
         if not table_body and next_line and #next_line:match "^ *" >= table_base then
-          origin.pipe_table_header =
-            table_header(leaf, next_line:sub(table_base + 1), not opens_item and paragraph_column == table_base)
+          origin.pipe_table_header = table_header(
+            leaf,
+            next_line:sub(table_base + 1),
+            not opens_item and paragraph_column == table_base,
+            cell_text
+          )
         end
         if origin.pipe_table_header then
           if lazy_item then
             indents[i], origin.column = string.rep(" ", table_base), table_base
           elseif opens_item then
+            local prefix = list_prefix_entry(line, base, origin, "")
+            prefix.text = prefix.text .. (task or "")
             expose_block_item({
               row = i,
               column = col,
-              content = leaf,
-              prefix = list_prefix_entry(line, base, origin, ""),
+              content = cell_text or leaf,
+              prefix = prefix,
             }, i)
           end
           table_column, paragraph_column, paragraph_item = table_base, nil, nil

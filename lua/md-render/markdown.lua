@@ -2175,7 +2175,7 @@ Markdown.render = function(
   if list_marker then
     local after_marker = rendered_text:sub(#list_marker + 1)
     -- Preserve empty tasks; following text needs separating whitespace.
-    local cb_match, cb_char = after_marker:match "^(%[([xX %-])%]%f[%s%z]%s?)"
+    local cb_match, cb_char = Markdown.task_marker(after_marker)
     if cb_match then
       local icon = pad_icon(icons.get_checkbox_icon(cb_char)) .. " "
       if cb_char == " " then
@@ -2635,6 +2635,14 @@ end
 Markdown.is_reference_link_def = function(line)
   local _, consumed = Markdown.parse_reference_links { line }
   return consumed[1] == true
+end
+
+--- Match a task at the start of an accepted list item's content.
+---@param content string
+---@return string? marker including one separator if present
+---@return string? state
+function Markdown.task_marker(content)
+  return content:match "^(%[([xX %-])%]%f[%s%z]%s?)"
 end
 
 --- Get the list marker type of a line.

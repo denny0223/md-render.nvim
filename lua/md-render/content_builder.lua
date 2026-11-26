@@ -60,6 +60,7 @@
 ---@field highlights MdRender.LineHighlight[]
 ---@field highlight_ns? integer namespace containing the rendered Markdown styles
 ---@field link_metadata MdRender.LinkMetadata[]
+---@field link_sources? table<integer, { link: MdRender.LinkMetadata, source: MdRender.SourceMap }[]> link labels that cross their rendered row's source
 ---@field code_blocks MdRender.CodeBlock[]
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
@@ -167,6 +168,7 @@ function ContentBuilder:result()
     lines = self.lines,
     highlights = self.highlights,
     link_metadata = self.link_metadata,
+    link_sources = self.link_sources,
     code_blocks = self.code_blocks,
     callout_folds = self.callout_folds,
     expandable_regions = self.expandable_regions,
@@ -247,6 +249,7 @@ local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
 local html_block = require "md-render.html_block"
 local inline = require "md-render.inline"
+local SourceMap = require "md-render.source_map"
 
 local wrap_words = wrap_mod.wrap_words
 
@@ -356,6 +359,19 @@ local function distribute_highlights(
 end
 
 local function add_rendered_link(self, entry)
+  local source = entry.source
+  if source then
+    entry.source = nil
+    local row = entry.line + 1
+    for _, run in ipairs(source.runs) do
+      if run.col < source.length and run.source_line ~= self.source_line_map[row] then
+        self.link_sources = self.link_sources or {}
+        self.link_sources[row] = self.link_sources[row] or {}
+        table.insert(self.link_sources[row], { link = entry, source = source })
+        break
+      end
+    end
+  end
   if entry.footnote_label then
     local anchor = "footnote-ref-" .. entry.footnote_label
     self.footnote_anchors[anchor] = self.footnote_anchors[anchor] or entry.line
@@ -409,6 +425,10 @@ local function distribute_links(
           col_start = local_start + prefix_len + lm_len,
           col_end = local_end + prefix_len + lm_len,
           url = link.url,
+          source = md_links._source_map and md_links._source_map:slice(
+            line_start_pos + local_start + content_offset,
+            line_start_pos + local_end + content_offset
+          ),
           footnote_label = link.footnote_label,
         })
         per_line[idx] = entries
@@ -578,6 +598,7 @@ function ContentBuilder:add_simple_markdown(rendered_text, md_highlights, md_lin
       col_start = link.col_start + #indent,
       col_end = link.col_end + #indent,
       url = link.url,
+      source = md_links._source_map and md_links._source_map:slice(link.col_start, link.col_end),
       footnote_label = link.footnote_label,
     })
   end
@@ -1039,6 +1060,15 @@ function ContentBuilder:add_markdown_line(
       block_context,
       source_lines and #source_lines > 1
     )
+
+  if source_runs and #md_links > 0 and not heading_content then
+    local absolute = {}
+    for i, run in ipairs(source_runs) do
+      absolute[i] =
+        { col = run.col, source_line = self._current_source_line + source_lines[run.source_line] - source_lines[1] }
+    end
+    md_links._source_map = SourceMap.from_runs(#rendered_text, absolute)
+  end
 
   local quote_prefix = ""
   if special_type == "blockquote" then

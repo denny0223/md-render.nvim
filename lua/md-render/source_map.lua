@@ -4,7 +4,10 @@
 local SourceMap = {}
 SourceMap.__index = SourceMap
 
-local function new_map(length, runs)
+---@param length integer
+---@param runs { col: integer, source_line: integer }[]
+---@return MdRender.SourceMap
+function SourceMap.from_runs(length, runs)
   return setmetatable({ length = length, runs = runs }, SourceMap)
 end
 
@@ -30,14 +33,14 @@ function SourceMap.new(text)
     source_line = source_line + 1
     runs[#runs + 1] = { col = pos, source_line = source_line }
   end
-  return new_map(#text, runs)
+  return SourceMap.from_runs(#text, runs)
 end
 
 ---@param length integer
 ---@param source_line integer
 ---@return MdRender.SourceMap
 function SourceMap.constant(length, source_line)
-  return new_map(length, { { col = 0, source_line = source_line } })
+  return SourceMap.from_runs(length, { { col = 0, source_line = source_line } })
 end
 
 -- Return the run containing offset, including a possible EOF transition.
@@ -75,7 +78,7 @@ function SourceMap:slice(first, last)
     if run.col > last then break end
     append(runs, run.col - first, run.source_line)
   end
-  return new_map(last - first, runs)
+  return SourceMap.from_runs(last - first, runs)
 end
 
 ---@param edits { first: integer, last: integer, value?: MdRender.SourceMap }[] ordered, nonoverlapping edits in original coordinates

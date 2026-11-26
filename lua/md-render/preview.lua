@@ -812,8 +812,16 @@ end
 --- Recover the physical owner for a concrete row; scrolling keeps interpolation.
 --- Returns nil when the underlying map is empty.
 ---@param rendered_line integer 1-indexed rendered line
+---@param col? integer 0-indexed byte under the cursor when returning to the source
 ---@return integer? 1-indexed source line, or nil if no map exists
-function Session:rendered_to_source(rendered_line)
+function Session:rendered_to_source(rendered_line, col)
+  local sources = col and self.content.link_sources and self.content.link_sources[rendered_line]
+  if sources then
+    for _, entry in ipairs(sources) do
+      local link = entry.link
+      if col >= link.col_start and col < link.col_end then return entry.source:at(col - link.col_start) end
+    end
+  end
   local owner = self.content.source_line_map and self.content.source_line_map[rendered_line]
   if owner then return owner end
   local pts = self:get_sync_points()
@@ -1042,12 +1050,12 @@ function Session:install_footer()
   local function update()
     local w = self.win
     if not w or not vim.api.nvim_win_is_valid(w) then return end
-    local rendered_line = vim.api.nvim_win_get_cursor(w)[1]
+    local rendered_line, col = unpack(vim.api.nvim_win_get_cursor(w))
     local chunks = display_utils.build_footer_chunks({
       name = name,
       -- Rendered lines don't line up with the source, so report the source
       -- line the cursor maps back to — that's the number the user can act on.
-      line = self:rendered_to_source(rendered_line) or rendered_line,
+      line = self:rendered_to_source(rendered_line, col) or rendered_line,
       total = #self.source_lines,
     }, vim.api.nvim_win_get_config(w).width)
 
@@ -1077,9 +1085,11 @@ end
 --- Restore the corresponding source position when a managed preview closes.
 function Session:sync_source_cursor(win)
   local view = self.views and self.views[win]
-  local line = view and view.lnum
-  if vim.api.nvim_win_is_valid(win) then line = vim.api.nvim_win_get_cursor(win)[1] end
-  local source_line = line and self:rendered_to_source(line)
+  local line, col = view and view.lnum, view and view.col
+  if vim.api.nvim_win_is_valid(win) then
+    line, col = unpack(vim.api.nvim_win_get_cursor(win))
+  end
+  local source_line = line and self:rendered_to_source(line, col)
   if not source_line or source_line < 1 or not vim.api.nvim_buf_is_valid(self.source_bufnr) then return end
   local source_win = vim.fn.win_findbuf(self.source_bufnr)[1]
   if source_win then
@@ -3366,8 +3376,8 @@ MdPreview.toggle = function(opts)
   -- ---- render → source ----
   if state and state.mode == "render" and cur_buf == state.render_buf then
     local session = MdPreview._sessions[state.render_buf]
-    local rendered_line = vim.api.nvim_win_get_cursor(win)[1]
-    local source_line = session and session:rendered_to_source(rendered_line) or nil
+    local line, col = unpack(vim.api.nvim_win_get_cursor(win))
+    local source_line = session and session:rendered_to_source(line, col) or nil
 
     if not vim.api.nvim_buf_is_valid(state.source_buf) then
       vim.notify("md-render: source buffer is no longer valid", vim.log.levels.WARN)

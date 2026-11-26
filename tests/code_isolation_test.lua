@@ -750,6 +750,21 @@ do
   assert_eq(c.link_metadata[1] and c.link_metadata[1].url, "#target", "the quoted definition retains its target")
 end
 
+do
+  local c = build { "> $$", "> ```lua", "> $$", "> ```", "> A|B", "> -|-", "> x|y", "> $$", "> A|B", "> -|-", "> x|y" }
+  local table_sources = {}
+  for row, source in ipairs(c.source_line_map) do
+    if c.table_lines[row - 1] then table_sources[#table_sources + 1] = source end
+  end
+  assert_eq(c.code_blocks[1].source_lines, { "$$" }, "dollar markers inside quoted code stay literal")
+  assert_eq(
+    { c.lines[3], c.lines[4], c.lines[5] },
+    { "│ A|B", "│ -|-", "│ x|y" },
+    "table-shaped rows stay literal"
+  )
+  assert_eq(table_sources, { 9, 10, 11 }, "only the dollar marker outside code re-enables tables")
+end
+
 -- Quoted list fences use the item's content column, even when it exceeds
 -- three spaces. Relative indent 0..3 opens code; four spaces stays in text.
 for _, number in ipairs { "10", "999999999" } do

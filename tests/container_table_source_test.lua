@@ -146,6 +146,14 @@ for _, prefix in ipairs { "", "> " } do
   local first = build(source { "history", "1. A|B", "-|-", "cell|tail" })
   contains(first, 2, "1. A|B -|- cell|tail")
 end
+local function table_sources(content)
+  local rows = {}
+  for row, src in ipairs(content.source_line_map) do
+    if content.table_lines[row - 1] then rows[#rows + 1] = src end
+  end
+  return rows
+end
+
 -- A quote can start on a later line of an item. Only its list indentation
 -- is mandatory; the nested quote marker itself can move by up to three columns.
 for _, item in ipairs {
@@ -160,6 +168,7 @@ for _, item in ipairs {
     local source = vim.list_extend(vim.deepcopy(opening), { header, delimiter, tabbed .. "x|INSIDE", "> > OUTSIDE" })
     local content = build(source)
     local first = #opening + 1
+    eq(table_sources(content), { first, first + 1, first + 2 }, "table stays in its list with a later quote")
     contains(content, first + 2, "INSIDE")
     eq(rows_at(content, first + 3), { "│ │ OUTSIDE" }, "dedented quote starts a separate paragraph")
     source[first + 1] = "> > -|-"
@@ -186,6 +195,7 @@ local reopened = build {
   ">   > > e|f|KEEP",
   "> > > OUTSIDE",
 }
+eq(table_sources(reopened), { 3, 4, 5, 9, 10, 11, 12, 13, 14 }, "tables retain each surviving ancestor")
 contains(reopened, 14, "KEEP")
 eq(rows_at(reopened, 15), { "│ │ │ OUTSIDE" }, "only quotes remain after the outer item ends")
 
@@ -214,5 +224,19 @@ for _, inner in ipairs { "", "  " } do
     contains(content, after + 2, "value")
   end
 end
+
+local math_exit = build {
+  "> - Parent",
+  ">",
+  ">   > $$",
+  ">   > A|B",
+  ">   > -|-",
+  ">   > x|y",
+  "> > Next|Table",
+  "> > -|-",
+  "> > z|outside",
+}
+contains(math_exit, 5, "-|-")
+eq(table_sources(math_exit), { 7, 8, 9 }, "leaving the item also ends its quoted dollar markers")
 
 print "Container table source ownership passed"

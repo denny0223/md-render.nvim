@@ -1763,6 +1763,15 @@ local function install_scroll_sync(session)
     end)
   end
 
+  -- Every fragment of a pipe-table row belongs to one physical source line.
+  -- Converted HTML tables only know the source of their opening tag.
+  local function pipe_table_owner(render_line)
+    local content = session.content
+    if not content.table_lines[render_line - 1] then return nil end
+    local owner = content.source_line_map[render_line]
+    if not (content.html_table_owners and content.html_table_owners[owner]) then return owner end
+  end
+
   local function sync_from_source(source_win)
     if not vim.api.nvim_win_is_valid(source_win) then return end
     if vim.api.nvim_win_get_buf(source_win) ~= session.source_bufnr then return end
@@ -1781,7 +1790,7 @@ local function install_scroll_sync(session)
     -- A render cursor that maps back to the source line the user is on is
     -- already pointing at the same place; only the rounding differs.
     local function in_sync(render_line)
-      local back = session:rendered_to_source_f(render_line)
+      local back = pipe_table_owner(render_line) or session:rendered_to_source_f(render_line)
       back = math.min(math.max(back, 1), source_lines)
       return math.floor(back + 0.5) == source_cursor_line
     end
@@ -1805,7 +1814,8 @@ local function install_scroll_sync(session)
     local src_bot_at_edge = render_botline >= render_lines
 
     local source_lines = vim.api.nvim_buf_line_count(session.source_bufnr)
-    local target_cursor = math.min(math.max(session:rendered_to_source_f(render_cursor_line), 1), source_lines)
+    local owner = pipe_table_owner(render_cursor_line)
+    local target_cursor = math.min(math.max(owner or session:rendered_to_source_f(render_cursor_line), 1), source_lines)
 
     -- The direction that used to trap the cursor. Every source line of a
     -- collapsed block maps to the one rendered line the block occupies, so
@@ -1814,6 +1824,7 @@ local function install_scroll_sync(session)
     -- line, which is what the backward map returns, would be a regression
     -- rather than a correction.
     local function in_sync(source_line)
+      if owner then return source_line == owner end
       local fwd = session:source_to_rendered_f(source_line)
       fwd = math.min(math.max(fwd, 1), render_lines)
       return math.floor(fwd + 0.5) == render_cursor_line
@@ -1859,6 +1870,16 @@ local function install_scroll_sync(session)
       local win = vim.api.nvim_get_current_win()
       if is_echo(win) then return end
       sync_from_render(win)
+    end,
+  })
+
+  -- A queued search followed by :q can close the preview before CursorMoved.
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      local win = tonumber(ev.match)
+      if win ~= vim.api.nvim_get_current_win() or vim.api.nvim_get_current_buf() ~= session.buf then return end
+      if pipe_table_owner(vim.api.nvim_win_get_cursor(win)[1]) and not is_echo(win) then sync_from_render(win) end
     end,
   })
 

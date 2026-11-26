@@ -550,5 +550,69 @@ test("the split opens with the cursor at the same height as in the source", func
   cleanup(source, render_win)
 end)
 
+local function open_table_split(lines)
+  local source = vim.api.nvim_create_buf(false, false)
+  vim.bo[source].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(source, 0, -1, false, lines)
+  local source_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(source_win, source)
+  preview.split { max_width = 28, mods = { vertical = true } }
+  local render_win = find_render_win(source)
+  vim.api.nvim_set_current_win(render_win)
+  return source, source_win, render_win, preview._toggle_sessions[source]
+end
+
+test("both split cursors stay on the physical row of a wrapped pipe-table cell", function()
+  local source, source_win, render_win, session = open_table_split {
+    "# Handoff",
+    "",
+    "> 資產負責團隊 | 值班主管狀態 | 文件",
+    "> --- | --- | ---",
+    "> A|B|[夜班備援交接聯絡表尾](phones.md#night)",
+    "> C|D|第二筆",
+  }
+  local tail = render_line_of(session, "尾")
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], 5, "the last cell fragment belongs to record A")
+  local marks = vim.api.nvim_buf_get_extmarks(source, vim.api.nvim_create_namespace "md_render_shadow", 0, -1, {})
+  assert_eq(marks[1] and marks[1][2] + 1, 5, "the shadow highlights the same record")
+
+  -- A fresh source sync must also recognize the last fragment as part of A.
+  vim.api.nvim_win_set_cursor(source_win, { 5, 0 })
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], tail, "the preview stays on the same fragment")
+
+  -- A search followed immediately by :q may leave no time for CursorMoved.
+  vim.api.nvim_win_set_cursor(source_win, { 6, 0 })
+  session._sync_from_source(source_win)
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  vim.cmd.close()
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 5, "closing the split leaves the source on A")
+  cleanup(source)
+end)
+
+test("a converted HTML table keeps the interpolated cursor inside its source block", function()
+  local source, source_win, render_win, session = open_table_split {
+    "# Handoff",
+    "",
+    "<table>",
+    "<tr><th>Team</th><th>Contact</th></tr>",
+    "<tr><td>A</td><td>Primary</td></tr>",
+    "<tr><td>B</td><td>Reserve</td></tr>",
+    "</table>",
+    "",
+    "After",
+  }
+  local line = render_line_of(session, "Reserve")
+  assert_true(session.content.table_lines[line - 1], "Reserve is displayed in a table")
+  local interpolated = math.floor(session:rendered_to_source_f(line) + 0.5)
+  assert_true(interpolated > session:rendered_to_source(line), "HTML rows share the opening tag's source")
+  vim.api.nvim_win_set_cursor(render_win, { line, 0 })
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the source cursor advances inside the HTML")
+  cleanup(source, render_win)
+end)
+
 print(string.format("split_cursor_sync_test: %d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

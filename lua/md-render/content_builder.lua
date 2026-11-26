@@ -65,6 +65,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean> table rows (0-indexed) requiring intact borders
+---@field html_table_owners? table<integer, boolean> source rows shared by a whole converted HTML table
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
 ---@field heading_layouts table<string, table> shared image layouts
@@ -93,6 +94,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean>
+---@field html_table_owners? table<integer, boolean>
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
 ---@field footnote_anchors table<string, integer>
@@ -173,6 +175,7 @@ function ContentBuilder:result()
     callout_folds = self.callout_folds,
     expandable_regions = self.expandable_regions,
     table_lines = self.table_lines,
+    html_table_owners = self.html_table_owners,
     image_placements = self.image_placements,
     text_placements = self.text_placements,
     heading_layouts = self.heading_layouts,
@@ -617,6 +620,10 @@ local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_ro
   -- Each pipe-table offset is relative to the header's physical source row.
   -- Text wraps and image placeholders can share the same offset.
   local saved_src_line = self._current_source_line
+  if not per_row_source then
+    self.html_table_owners = self.html_table_owners or {}
+    self.html_table_owners[saved_src_line] = true
+  end
   for i = 1, #lines do
     if per_row_source and src_offsets and src_offsets[i] then
       self._current_source_line = saved_src_line + src_offsets[i]

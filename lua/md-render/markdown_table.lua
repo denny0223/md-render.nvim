@@ -82,7 +82,9 @@ end
 ---@return boolean
 function MarkdownTable.is_body_row(line, in_paragraph)
   local indent, text = line:match "^([ \t]*)(.*)$"
-  if fence_mod.indent_columns(indent) >= 4 or text == "" then return false end
+  if text == "" then return false end
+  -- Four columns start code between blocks, but continue an open paragraph.
+  if fence_mod.indent_columns(indent) >= 4 then return in_paragraph or false end
   if text:sub(1, 1) == "|" then return true end
   if fence_mod.opening(line) then return false end
   -- Images, autolinks and inline HTML remain cell content. Complete HTML

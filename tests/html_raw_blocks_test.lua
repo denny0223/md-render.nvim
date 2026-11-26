@@ -1129,8 +1129,29 @@ for _, case in ipairs {
   eq(c.code_blocks[1].prefix_len, 8, "a different physical scaffold cannot inherit the former item gap")
 end
 
+local handoff_source = {
+  "> - 值班",
+  ">   > <p>交接</p>",
+  ">",
+  ">   > 地區 | 狀態",
+  ">   > --- | ---",
+  "> > 停機時 | 讀面板 | [復原手冊](#recovery)",
+  "",
+  "# Recovery",
+}
+do
+  local c = build(handoff_source)
+  local table_sources = {}
+  for row, src in ipairs(c.source_line_map) do
+    if c.table_lines[row - 1] then table_sources[#table_sources + 1] = src end
+  end
+  eq(table_sources, { 4, 5 }, "the blank ends raw HTML inside the list and the dedented quote ends its table")
+  eq(targets(c), { { 6, "復原手冊", "#recovery" } }, "the outer quote keeps its complete link")
+end
+
 -- Fresh public tab preview and rebuild use the same source, literal bytes and links.
 for _, source in ipairs {
+  handoff_source,
   anchor_source,
   quoted_href_source,
   multiline_attribute_source,
@@ -1195,6 +1216,12 @@ for _, source in ipairs {
       urls(expected_marks),
       "public actual URL marks match supported anchors"
     )
+    if source == handoff_source then
+      local link = session.content.link_metadata[1]
+      vim.api.nvim_win_set_cursor(0, { link.line + 1, link.col_start })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "xt", false)
+      eq(session.content.source_line_map[vim.api.nvim_win_get_cursor(0)[1]], 8, "Enter reaches the recovery heading")
+    end
     if step == 1 then session:rebuild() end
   end
   vim.api.nvim_set_current_buf(source_buf)

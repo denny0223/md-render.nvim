@@ -1715,13 +1715,21 @@ local function list_content_column(line, column, in_paragraph)
   return #ws + #marker + (gap_width > 0 and gap_width <= 4 and gap_width or 1), content
 end
 
+-- A lookahead may inspect a dedent without closing any of the open items.
+local function list_ancestor_column(item_cols, ws)
+  for depth = #item_cols, 1, -1 do
+    if ws >= item_cols[depth] then return item_cols[depth], depth end
+  end
+  return 0, 0
+end
+
 --- Track the real content columns of open list items, before inspecting fences.
 local function list_container_column(line, item_cols, column, paragraph_column, accepted_item)
   local ws = #line:match "^ *"
-  while #item_cols > 0 and ws < item_cols[#item_cols] do
-    table.remove(item_cols)
+  local base, depth = list_ancestor_column(item_cols, ws)
+  for i = #item_cols, depth + 1, -1 do
+    item_cols[i] = nil
   end
-  local base = item_cols[#item_cols] or 0
   local col, content
   if accepted_item ~= false then
     col, content = list_content_column(line, column, paragraph_column == base)
@@ -1759,7 +1767,7 @@ end
 
 -- A quote inside a list consumes the item's indent before its own optional
 -- indentation. Keep the physical columns for layout and literal content.
-local function quote_content(line, column, limit, owner_columns, owner)
+local function quote_content(line, column, limit, owner, display_columns)
   local columns = {}
   local prefix = ""
   while #columns < math.min(limit or inline.MAX_NESTING, inline.MAX_NESTING) do
@@ -1769,15 +1777,15 @@ local function quote_content(line, column, limit, owner_columns, owner)
     -- A later quote can open inside an existing item. Peel the list first
     -- so its content column remains mandatory on the delimiter and body.
     if owner and #columns == owner.depth and #owner.items > 0 then
-      local item = list_container_column(structural, owner.items, column, nil, false)
+      local item = list_ancestor_column(owner.items, ws)
       if item > 0 and ws <= item + 3 then return line, columns, column, prefix, true end
     end
-    local owner_gap = owner_columns
+    local display_gap = display_columns
       and #columns > 0
-      and owner_columns[#columns + 1]
-      and owner_columns[#columns + 1] - owner_columns[#columns] - 2
+      and display_columns[#columns + 1]
+      and display_columns[#columns + 1] - display_columns[#columns] - 2
     local minimum = owner and owner.list_gaps and owner.list_gaps[#columns + 1] or 0
-    if ws < minimum or (ws > minimum + 3 and ws ~= owner_gap) then break end
+    if ws < minimum or (ws > minimum + 3 and ws ~= display_gap) then break end
     local _
     _, line, column = split_quote_marker(structural:sub(ws + 1), column + ws)
     -- Canonical markers preserve quote identity; intervening indent stays physical.
@@ -1806,7 +1814,7 @@ local function quoted_container_row(line, outer, quote, inner)
   line = expand_leading_tabs(line)
   local ws = #line:match "^ *"
   if ws < outer or ws > outer + 3 then return end
-  local content, columns, column, scaffold = quote_content(line:sub(ws + 1), ws, quote.depth, nil, quote)
+  local content, columns, column, scaffold = quote_content(line:sub(ws + 1), ws, quote.depth, quote)
   if #columns ~= quote.depth then return end
   content = expand_leading_tabs(content, column)
   if #content:match "^ *" < inner and not content:match "^ *$" then return end
@@ -1856,6 +1864,7 @@ local function quote_paragraph_line(line, column, missing_marker, container)
   end
   if line:match "^%s*$" then return false end
   if line:match "^    " then return true end -- indented code cannot interrupt a paragraph
+  if line:match "^ *>" then return false end
   -- A new unmarked list belongs outside the quote, even when its starting
   -- number could not interrupt the paragraph with every marker present.
   if missing_marker and is_list_item(line) then return false end
@@ -2037,12 +2046,10 @@ local function strip_container_indent(lines)
     end
     -- Settle root literal ownership before comments, quotes or list markers
     -- can claim the line. Keep tabs beyond the four structural columns intact.
+    local root_ws, root_base
     if not open_fence and not comment_state then
-      local ws = fence_mod.indent_columns(line:match "^[ \t]*")
-      local base = 0
-      for _, col in ipairs(item_cols) do
-        if col <= ws then base = col end
-      end
+      root_ws = fence_mod.indent_columns(line:match "^[ \t]*")
+      root_base = list_ancestor_column(item_cols, root_ws)
       if in_root_code and line:match "^[ \t]*$" then
         code_blanks[#code_blanks + 1] = i
         result[i] = line
@@ -2052,10 +2059,10 @@ local function strip_container_indent(lines)
         and not paragraph_column
         and not (quote and quote.paragraph)
         and not (quote and #quote.items > 0)
-        and ws - base >= 4
+        and root_ws - root_base >= 4
         and not line:match "^[ \t]*$"
       then
-        own_indented_code(i, line, base)
+        own_indented_code(i, line, root_base)
         goto next_source
       end
     end
@@ -2064,24 +2071,30 @@ local function strip_container_indent(lines)
     -- its enclosing list. A real quote at another list column ends that owner.
     if quote and quote.paragraph and not open_fence and not comment_state then
       local structural = expand_leading_tabs(line)
-      local ws = #structural:match "^ *"
-      local base = 0
-      for _, col in ipairs(item_cols) do
-        if col <= ws then base = col end
-      end
-      local content, columns, column = structural, {}, 0
-      local marked = structural:sub(ws + 1, ws + 1) == ">" and ws - base <= 3
+      local content, columns, column, matched_base = structural, {}, 0, 0
+      local marked = structural:sub(root_ws + 1, root_ws + 1) == ">" and root_ws - root_base <= 3
       if marked then
-        content, columns, column = quote_content(structural:sub(ws + 1), ws, nil, quote.columns)
-      elseif ws >= quote.base then
+        content, columns, column = quote_content(structural:sub(root_ws + 1), root_ws, quote.depth, quote)
+        if #columns < quote.depth then
+          local parent = quote.parent
+          while parent and parent.depth > #columns do
+            parent = parent.parent
+          end
+          if parent and parent.depth == #columns then
+            matched_base = list_ancestor_column(parent.items, fence_mod.indent_columns(content:match "^[ \t]*", column))
+          end
+        end
+      elseif root_ws >= quote.base then
         content, column = strip_container_prefix(line, quote.base), quote.base
+      else
+        matched_base = root_base
       end
       if
-        (not marked or base == quote.base)
+        (not marked or root_base == quote.base)
         and #columns < quote.depth
-        and quote_paragraph_line(content, column, true)
+        and quote_paragraph_line(content, column, true, matched_base)
       then
-        origin.column = marked and ws or column
+        origin.column = marked and root_ws or column
         origin.quote_columns = columns
         for depth = #columns + 1, quote.depth do
           columns[depth] = column -- the virtual marker consumes no source columns
@@ -2091,7 +2104,7 @@ local function strip_container_indent(lines)
         result[i] = string.rep("> ", quote.depth) .. content
         if quote.base > 0 then indents[i] = string.rep(" ", quote.base) end
         local inner = quote.items[#quote.items] or 0
-        local header = strip_container_prefix(content, inner, column)
+        local header = strip_container_prefix(content, matched_base, column)
         local parsed_header = quoted_header(i, header, quote.base, quote, inner, true)
         if parsed_header then
           collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
@@ -2146,9 +2159,8 @@ local function strip_container_indent(lines)
         local base, col, item_content = 0, nil, nil
         local lazy_item = paragraph_column
           and #item_cols > 0
-          and #line:match "^ *" < paragraph_column
-          and not is_list_item(line)
-          and quote_paragraph_line(line, 0, true)
+          and root_ws < paragraph_column
+          and quote_paragraph_line(line, 0, true, root_base)
         if not lazy_item then
           local _
           base, col, _, item_content = list_container_column(line, item_cols, nil, paragraph_column)
@@ -2254,29 +2266,17 @@ local function strip_container_indent(lines)
     end
     local base = #(indents[i] or "")
     if quote and quote.base ~= base then quote = nil end
-    local limit = quote and (quote.fence or quote.comment or quote.html) and quote.depth or nil
-    -- A shallower row can return to an item whose nested quote just ended.
-    while quote and quote.parent and not limit and not quoted_container_row(lines[i], base, quote, 0) do
+    -- Match the required list columns at each quote, allowing the marker's
+    -- optional indentation to vary. An exit resumes its surviving parent.
+    while quote and (quote.parent or quote.fence or quote.html or quote.comment) do
+      local inner = quote.fence and quote.fence.container or quote.html and quote.html.container or 0
+      if quoted_container_row(lines[i], base, quote, inner) then break end
+      if quote.fence then origin.code = false end
       quote = quote.parent
     end
+    local limit = quote and (quote.fence or quote.comment or quote.html) and quote.depth or nil
     local content, quote_columns, column, ancestor_prefix, item_quote =
-      quote_content(result[i], origin.column, limit, quote and quote.columns, quote)
-    -- A blank quote row may omit list indentation while keeping its quote ancestors.
-    if
-      quote
-      and (quote.fence or quote.html)
-      and quote.ancestor_prefix
-      and not (content:match "^[ \t]*$" and vim.startswith(quote.ancestor_prefix, ancestor_prefix))
-      and not vim.startswith(
-        ancestor_prefix .. string.rep(" ", fence_mod.indent_columns(content:match "^[ \t]*", column)),
-        quote.ancestor_prefix
-      )
-    then
-      -- A quote outside the item can have more markers than the old code owner.
-      quote, limit = nil, nil
-      origin.code = false
-      content, quote_columns, column, ancestor_prefix = quote_content(result[i], origin.column)
-    end
+      quote_content(result[i], origin.column, limit, quote)
     if not limit and fence_mod.indent_columns(content:match "^[ \t]*", column) <= 3 then
       content = expand_leading_tabs(content, column)
     end
@@ -2301,7 +2301,8 @@ local function strip_container_indent(lines)
       local enclosing = quote
       quote = { base = base, depth = depth, items = {}, paragraph = false }
       if enclosing and enclosing.depth < depth and enclosing.list_gaps then
-        enclosing.paragraph, enclosing.paragraph_item = false, nil
+        -- A directly nested quote leaves the previous items at this depth.
+        enclosing.items, enclosing.paragraph, enclosing.paragraph_item = {}, false, nil
         quote.parent, quote.list_gaps = enclosing, enclosing.list_gaps
         quote.columns, quote.child_base = vim.deepcopy(quote_columns), 0
       end
@@ -2343,15 +2344,8 @@ local function strip_container_indent(lines)
       end
       goto next_source
     end
-    local quote_suffix
-    local literal_child = quote.child_base ~= nil
-      and not quote.paragraph
-      and fence_mod.indent_columns(content:match "^[ \t]*", column) - quote.child_base >= 4
-    if not quote.fence and not literal_child then
-      quote.comment, quote_suffix = block_comment_step(quote.comment, content)
-    end
-    if quote_suffix ~= nil then
-      quote.paragraph, quote.paragraph_item = false, nil
+    if quote.comment then
+      quote.comment = block_comment_step(quote.comment, content)
       goto next_source
     end
     local local_base, col, item_content = quote.items[#quote.items] or 0, nil, nil
@@ -2381,7 +2375,7 @@ local function strip_container_indent(lines)
     origin.list_column = quote.child_base and local_base or nil
     -- Each accepted prefix consumes source bytes. Reuse the same marker
     -- decision after a quote exposes another item, retaining physical columns.
-    while origin.list_column ~= nil do
+    while not quote.fence and origin.list_column ~= nil do
       local inner = strip_container_prefix(content, local_base, column)
       local leaf, columns, leaf_column, scaffold =
         quote_content(inner, column + local_base, inline.MAX_NESTING - #origin.quote_columns)
@@ -2428,6 +2422,26 @@ local function strip_container_indent(lines)
     quote.empty_item = col and leaf:match "^[ \t]*$" and col or nil
     local paragraph_leaf = col and leaf or strip_container_prefix(leaf, local_base, column)
     local table_base = col or local_base
+    local leaf_indent = fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + table_base)
+    local html_kind = not quote.fence
+      and html_block.start(paragraph_leaf, quote.paragraph and not col, column + table_base)
+    if html_kind then
+      origin.html = i
+      quote.paragraph = false
+      quote.ancestor_prefix = ancestor_prefix .. string.rep(" ", table_base)
+      if not html_block.ends(html_kind, paragraph_leaf) then
+        quote.html = { kind = html_kind, src = i, container = table_base }
+      end
+      goto next_source
+    end
+    if not quote.fence and (quote.paragraph or leaf_indent < 4) then
+      local suffix
+      quote.comment, suffix = block_comment_step(nil, paragraph_leaf)
+      if suffix ~= nil then
+        quote.paragraph, quote.paragraph_item = false, nil
+        goto next_source
+      end
+    end
     -- Quoted dollar markers suppress tables while ordinary quote blocks still parse normally.
     if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
       if not math_quote then
@@ -2450,25 +2464,12 @@ local function strip_container_indent(lines)
       collect_quoted_table(i, paragraph_leaf, parsed_header, base, quote, table_base)
       goto next_source
     end
-    local html_kind = not quote.fence
-      and html_block.start(paragraph_leaf, quote.paragraph and not col, column + (col or local_base))
-    if html_kind then
-      origin.html = i
-      quote.paragraph = false
-      quote.ancestor_prefix = ancestor_prefix .. string.rep(" ", col or local_base)
-      if not html_block.ends(html_kind, paragraph_leaf) then
-        quote.html = { kind = html_kind, src = i, container = col or local_base }
-      end
-      goto next_source
-    end
     local is_fence
     quote.fence, is_fence = fence_mod.step(quote.fence, leaf, column, col and 0 or local_base)
     -- Later passes must not reopen fence-looking text inside literal code.
     origin.code_opener = is_fence and quote.fence ~= nil
     origin.code_closer = is_fence and quote.fence == nil
-    origin.code = quote.fence ~= nil
-      or is_fence
-      or (not col and fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + local_base) >= 4)
+    origin.code = quote.fence ~= nil or is_fence or (not col and leaf_indent >= 4)
     origin.indented_code = origin.code and not quote.fence and not is_fence
     if quote.child_base ~= nil and not quote.fence and not is_fence then
       if content:match "^[ \t]*$" and quote.indented then
@@ -3941,7 +3942,7 @@ function ContentBuilder:render_document(lines, opts)
         local text, prefix_indent = prefix.text, base_indent
         if #prefix.quote_columns > 0 then
           local ws = text:match "^ *"
-          text = quote_content(text:sub(#ws + 1), #ws, #prefix.quote_columns, prefix.quote_columns)
+          text = quote_content(text:sub(#ws + 1), #ws, #prefix.quote_columns, nil, prefix.quote_columns)
           text = string.rep("> ", #prefix.quote_columns) .. text
           prefix_indent = prefix_indent .. ws
         end

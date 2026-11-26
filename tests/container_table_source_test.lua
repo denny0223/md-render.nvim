@@ -154,6 +154,77 @@ local function table_sources(content)
   return rows
 end
 
+local function separator_columns(content, src)
+  local count = 0
+  for _, cell in ipairs(vim.split(rows_at(content, src)[1], "│", { plain = true })) do
+    if cell:find("─", 1, true) then count = count + 1 end
+  end
+  return count
+end
+
+-- The first quote returns from Child to Parent. Leaving Parent starts a
+-- different quote even when the two quote markers have the same depth.
+for _, items in ipairs {
+  { "- Parent", "  - Child", "  > ", "> " },
+  { "12) Parent", "    - Child", "\t> ", "> " },
+  { "1. Parent", "   1. Child", "    > ", "> " },
+  { "1. Parent", "   1. Child", "     > ", "> " },
+  { "> - Parent", ">   - Child", ">   > ", "> > " },
+  { "> 12) Parent", ">     - > Child", ">     > ", "> > " },
+} do
+  local parent, child, inside, outside = unpack(items)
+  local source = {
+    parent,
+    child,
+    inside .. "H|B",
+    inside .. "-|-",
+    outside .. "X|Y|Z",
+    outside .. "-|-|-",
+    outside .. "x|y|[PAGER](#pager)",
+    "",
+    "# Pager",
+  }
+  local separate = build(source)
+  eq(table_sources(separate), { 3, 4, 5, 6, 7 }, "each table owns its header, delimiter and body")
+  eq({ separator_columns(separate, 4), separator_columns(separate, 6) }, { 2, 3 }, "both tables retain their columns")
+  contains(separate, 5, "Z")
+  contains(separate, 7, "PAGER")
+  local link = assert(separate.link_metadata[1])
+  eq({ separate.source_line_map[link.line + 1], link.url }, { 7, "#pager" }, "third column keeps its link")
+  source[4] = outside .. "-|-"
+  eq(table_sources(build(source)), { 5, 6, 7 }, "delimiter cannot leave the header's parent item")
+end
+
+-- The list margin is mandatory on every row. Spaces before a quote are
+-- optional after that margin, even when the preceding paragraph is open.
+local varied = build {
+  "> - > text",
+  ">     > X|Y|Z",
+  ">   > -|-|-",
+  ">\t > x|y|[PAGER](#pager)|[EXTRA](#drop)",
+  ">      > single",
+}
+eq(table_sources(varied), { 2, 3, 4, 5 }, "physical quote markers can vary within the same item")
+contains(varied, 1, "text")
+contains(varied, 2, "Z")
+contains(varied, 4, "PAGER")
+contains(varied, 5, "single")
+eq(#varied.link_metadata, 1, "an excess body cell stays outside the table's columns")
+eq(varied.link_metadata[1].url, "#pager", "the third column retains its link")
+
+local overindented = build { "> - > text", ">       > H|B", ">       > -|-", ">       > x|y" }
+eq(table_sources(overindented), {}, "overindented quote markers are text within the paragraph")
+local continued = build { "12) Parent", "    - Child", "    H|B", "      -|-", "      x|y", "    > Next" }
+eq(table_sources(continued), { 3, 4, 5 }, "underindented text can continue the child's paragraph into a header")
+contains(continued, 6, "    │ Next")
+local missing_quote = build { "> - Parent", ">   - Child", "\t> H|B", ">     -|-" }
+eq(table_sources(missing_quote), { 3, 4 }, "a missing quote marker leaves the tab in the paragraph")
+contains(missing_quote, 3, "> H")
+
+local closed_items =
+  build { "> - > 12) > Child", ">   > > H|B", ">   > > -|-", ">     >     > X|Y", ">     >     > -|-" }
+eq(table_sources(closed_items), { 2, 3 }, "the new quote leaves the ordered item closed on subsequent lines")
+
 -- A quote can start on a later line of an item. Only its list indentation
 -- is mandatory; the nested quote marker itself can move by up to three columns.
 for _, item in ipairs {
@@ -238,5 +309,25 @@ local math_exit = build {
 }
 contains(math_exit, 5, "-|-")
 eq(table_sources(math_exit), { 7, 8, 9 }, "leaving the item also ends its quoted dollar markers")
+
+local math_indent = build {
+  "> - Steps",
+  ">   > $$",
+  ">     > [guide]",
+  ">     > H|B",
+  ">     > -|-",
+  ">     > x|y|[extra](#jump)",
+  ">     > $$",
+  "",
+  "[guide]: /guide",
+}
+eq(table_sources(math_indent), {}, "optional quote indentation preserves literal math rows")
+eq(
+  vim.tbl_map(function(link)
+    return { math_indent.source_line_map[link.line + 1], link.url }
+  end, math_indent.link_metadata),
+  { { 3, "/guide" }, { 6, "#jump" } },
+  "ordinary links retain their physical source rows inside quoted dollar markers"
+)
 
 print "Container table source ownership passed"

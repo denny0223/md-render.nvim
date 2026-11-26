@@ -1359,6 +1359,39 @@ do
   assert(ok, err)
 end
 
+-- A fence inside a list's child quote consumes just that quote on each row.
+for _, case in ipairs {
+  { { "> - steps" }, "> ", "  " },
+  { { "> - outer", ">   > 10) steps" }, ">   > ", "    " },
+} do
+  local source, parent, margin = unpack(case)
+  local prefix = parent .. margin
+  local body = { "> [demo](#target)", "- [demo](#target)", "A|B", "-|-", "[guide]: #draft", "\t> keep tab\t" }
+  source[#source + 1] = prefix .. "  > ```md"
+  local rows = {}
+  for i, payload in ipairs(body) do
+    source[#source + 1] = prefix .. string.rep(" ", i % 4) .. "> " .. payload
+    rows[i] = #source
+  end
+  source[#source + 1] = prefix .. " >\t```"
+  local outside = #source + 1
+  vim.list_extend(source, { parent .. "> [guide]", "", "[guide]: #published" })
+  local c = build(source)
+  local block = c.code_blocks[1]
+  assert_eq(#c.code_blocks, 1, "one fence owns the entire nested quote sample")
+  assert_eq(block and block.source_lines, body, "literal quote, list, table and tab bytes stay in the fence")
+  assert_eq(
+    block and vim.list_slice(c.source_line_map, block.start_line + 1, block.end_line + 1),
+    rows,
+    "each literal row keeps its physical source line"
+  )
+  assert_eq(c.table_lines, {}, "a literal delimiter cannot create a table")
+  local links = vim.tbl_map(function(link)
+    return { c.source_line_map[link.line + 1], link.url }
+  end, c.link_metadata)
+  assert_eq(links, { { outside, "#published" } }, "only the reference outside the fence is active")
+end
+
 -- A marked blank may omit its list indent, but cannot change quote ancestry.
 do
   local cases = {
@@ -1404,8 +1437,9 @@ do
       link_source = 7,
     },
     {
+      -- The bare outer marker ends the fence's quote. Item 3 still owns the next indented quote.
       source = { "> 3. > ```lua", ">    > old", ">", ">    > [real]: /safe", ">    >", ">    > [real]" },
-      lines = { "│ 3. ", "│    │ old", "│ ", "│ │ ", "│ │ real" },
+      lines = { "│ 3. ", "│    │ old", "│    ", "│    │ ", "│    │ real" },
       rows = { 1, 2, 3, 5, 6 },
       blocks = { { "old" } },
       link_source = 6,

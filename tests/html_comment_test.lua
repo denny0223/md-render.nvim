@@ -430,6 +430,17 @@ for _, collapsed in ipairs { false, true } do
 end
 
 -- Definition collectors must see comment boundaries, not hidden definitions or fences.
+for _, source in ipairs {
+  { "> - steps", ">    > <!--", ">   > [guide]: #draft", ">   > -->", "", "[guide]", "", "[guide]: #published" },
+  { "> 10) steps", ">     <!--", ">     [guide]: #draft", "> [guide]: #published", ">", "> [guide]" },
+} do
+  local c = build(source)
+  local links = vim.tbl_map(function(link)
+    return { c.source_line_map[link.line + 1], link.url }
+  end, c.link_metadata)
+  assert_eq(links, { { 6, "#published" } }, "a quoted comment hides only definitions in its list item")
+end
+
 for _, opening in ipairs { "<!--", "<div><!--" } do
   local c = build { opening, "[ref]: https://hidden.example", "[^a]: hidden", "```", "-->tail", "[ref] text[^a]" }
   assert_eq(c.lines, { "tail", "[ref] text[^a]" }, "hidden definitions cannot create links or a footnote section")

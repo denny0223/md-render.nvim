@@ -1991,6 +1991,7 @@ local function strip_container_indent(lines)
       origins[index] = {
         column = column,
         quote_columns = columns,
+        list_gaps = owner.list_gaps,
         ancestor_prefix = scaffold .. string.rep(" ", inner),
         list_column = origin.list_column,
         literal_table_row = origin.literal_table_row,
@@ -2096,6 +2097,7 @@ local function strip_container_indent(lines)
       then
         origin.column = marked and root_ws or column
         origin.quote_columns = columns
+        origin.list_gaps = quote.list_gaps
         for depth = #columns + 1, quote.depth do
           columns[depth] = column -- the virtual marker consumes no source columns
         end
@@ -2307,6 +2309,7 @@ local function strip_container_indent(lines)
         quote.columns, quote.child_base = vim.deepcopy(quote_columns), 0
       end
     end
+    origin.list_gaps = quote.list_gaps
     if quote.html then
       local leaf = strip_container_prefix(content, quote.html.container, column)
       if quote.html.kind >= 6 and leaf:match "^[ \t]*$" then
@@ -2382,6 +2385,7 @@ local function strip_container_indent(lines)
       if #columns == 0 then break end
       local list_gaps = vim.deepcopy(quote.list_gaps or {})
       list_gaps[#origin.quote_columns + 1] = local_base
+      origin.list_gaps = list_gaps
       ancestor_prefix = ancestor_prefix .. string.rep(" ", local_base) .. scaffold
       for _, next_column in ipairs(columns) do
         origin.quote_columns[#origin.quote_columns + 1] = next_column
@@ -2511,6 +2515,19 @@ local function strip_container_indent(lines)
   end
 
   return result, indents, origins, list_bases
+end
+
+local function inside_callout(owner, origin, depth, container)
+  if depth < owner.depth or container ~= owner.container then return false end
+  if origin.list_prefixes and #origin.list_prefixes[1].quote_columns < owner.depth then return false end
+  -- Only lists between the opening quote markers are ancestors of this callout.
+  local opened, current = owner.list_gaps, origin.list_gaps
+  if opened ~= current then
+    for level = 2, owner.depth do
+      if (opened and opened[level]) ~= (current and current[level]) then return false end
+    end
+  end
+  return true
 end
 
 -- Return the first row after a validated table, preserving source/container
@@ -3280,7 +3297,7 @@ function ContentBuilder:render_document(lines, opts)
   local after_root_table = false
   local truncated = false
   local current_alert_type = nil
-  local alert_container, alert_depth
+  local alert_owner
   local callout_ranges = {}
   local skip_callout_body = false
   local in_callout_code_block = false
@@ -3909,7 +3926,7 @@ function ContentBuilder:render_document(lines, opts)
     end
     for index = #callout_ranges, 1, -1 do
       local range = callout_ranges[index]
-      if quote_depth < range.depth or container_indent ~= range.container then
+      if not inside_callout(range, origin, quote_depth, container_indent) then
         range.fold.end_source_line = src_indices[src_idx] - 1 + source_line_offset
         range.fold.end_line = #self.lines - 1
         table.remove(callout_ranges, index)
@@ -3919,14 +3936,16 @@ function ContentBuilder:render_document(lines, opts)
     -- next line is hidden. Qiita note markers are added later in this loop.
     if
       not in_qiita_note
-      and (not line:match "^>" or (alert_depth and (quote_depth < alert_depth or container_indent ~= alert_container)))
+      and (
+        not line:match "^>" or (alert_owner and not inside_callout(alert_owner, origin, quote_depth, container_indent))
+      )
     then
       in_callout_code_block = false
       callout_code_fence = nil
       callout_code_lang = nil
       skip_callout_body = false
       current_alert_type = nil
-      alert_depth = nil
+      alert_owner = nil
     end
     -- An implicit details summary precedes even a list marker sharing the
     -- table header's source row. A collapsed summary conceals both of them.
@@ -5524,7 +5543,7 @@ function ContentBuilder:render_document(lines, opts)
               end
             end
             current_alert_type = alert_type
-            alert_container, alert_depth = container_indent, quote_depth
+            alert_owner = { container = container_indent, depth = quote_depth, list_gaps = origin.list_gaps }
             is_heading = true -- suppress blank line after header (like heading)
 
             if fold_mod then
@@ -5544,7 +5563,8 @@ function ContentBuilder:render_document(lines, opts)
                 end_source_line = #source_origins + source_line_offset,
               }
               table.insert(self.callout_folds, fold)
-              callout_ranges[#callout_ranges + 1] = { fold = fold, depth = quote_depth, container = container_indent }
+              alert_owner.fold = fold
+              callout_ranges[#callout_ranges + 1] = alert_owner
               if is_collapsed then skip_callout_body = true end
             end
 

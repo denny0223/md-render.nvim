@@ -351,4 +351,50 @@ eq(
   { "", "... (truncated)", 5 },
   "source blank counts towards the budget"
 )
+
+for _, prefixes in ipairs {
+  { "> - > ", ">     > ", "> > ", "> > ", ">   > " }, -- optional indent before leaving the item
+  { "> - > ", ">   > ", "> - > ", ">   > " }, -- next item at the same content column
+  { "- > ", "  > ", "- > ", "  > " },
+  { "> ", "> > ", "", "" }, -- deeper quotes still belong to the warning
+  { "> - > ", ">   > - > ", "> > ", "> > ", ">   >   > " }, -- a descendant item adds another quote
+} do
+  local header, inside, outside, rest, continuation = unpack(prefixes)
+  with_split({
+    header .. "[!WARNING]- Routes",
+    inside .. "Name | State",
+    (continuation or inside) .. "--- | ---",
+    (continuation or inside) .. "Private | Off",
+    outside .. "Region | Team | Contact",
+    rest .. "--- | --- | ---",
+    rest .. "East | Ops | [Pager](#pager)",
+    "",
+    "# Pager",
+  }, function(s)
+    resize(s, 64)
+    local function check_outside()
+      local c = s.content
+      local row = s:source_to_rendered(7)
+      local byte = assert(c.lines[row]:find("Pager", 1, true), "outside cell is visible") - 1
+      assert(c.table_lines[row - 1], "outside link stays in its table")
+      assert(not groups_at(s, row - 1, 0).MdRenderAlertWarningBg, "warning ends before the outside table")
+      eq(links.at(s.buf, s.ns, row - 1, byte), "#pager", "outside cell keeps its URL")
+      eq(enter(s, row, byte), 9, "outside cell opens the heading")
+    end
+    local fold = s.content.callout_folds[1]
+    eq(fold.end_source_line, 4, "collapsed warning ends at its own table")
+    check_outside()
+    vim.api.nvim_win_set_cursor(s.win, { fold.header_line + 1, 0 })
+    feed "zo"
+    fold = s.content.callout_folds[1]
+    local row = s:source_to_rendered(4)
+    eq({ fold.end_line + 1, fold.end_source_line }, { row, 4 }, "open warning ends at its last cell")
+    assert(groups_at(s, row - 1, 0).MdRenderAlertWarningBg, "inside table has the warning background")
+    check_outside()
+    vim.api.nvim_win_set_cursor(s.win, { row, 0 })
+    feed "zc"
+    assert(s.content.callout_folds[1].collapsed and not vim.list_contains(s.content.source_line_map, 4))
+    check_outside()
+  end)
+end
 print "Quoted tables: split reflow, callout folds, footnotes and image hit testing OK"

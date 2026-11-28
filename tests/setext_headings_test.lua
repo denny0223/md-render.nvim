@@ -256,6 +256,56 @@ test("item Setext headings accept reference definitions only at the paragraph st
   end
 end)
 
+test("lazy list text keeps its paragraph available for a later Setext underline", function()
+  for _, destination in ipairs { "===", "--", "guide.md", "#destination" } do
+    local content = build { "- [entry]:", destination, "  Operations handover", "  ---", "", "Read [entry]." }
+    eq(headings(content), { { "  ## Operations handover", 3 } }, "the heading starts after the consumed definition")
+    local link = assert(content.link_metadata[1])
+    eq(
+      { link.url, content.source_line_map[link.line + 1] },
+      { destination, 6 },
+      "the reference keeps its target and source"
+    )
+  end
+  for _, marker in ipairs { "===", "--" } do
+    local content = build { "- Step one", marker, "  then step two", "  ---" }
+    eq(
+      headings(content),
+      { { "  ## Step one " .. marker .. " then step two", 1 } },
+      "lazy text remains inside the item heading"
+    )
+  end
+  local long = build { "12345) Step one", "\t===", "       then step two", "       ---" }
+  eq(
+    headings(long)[1][1]:match "(## .*)$",
+    "## Step one === then step two",
+    "a tab can omit part of a wide item margin"
+  )
+  local outside = build { "- Step one", "---", "  then step two", "  ---" }
+  eq(headings(outside), { { "## then step two", 3 } }, "an unindented thematic break ends the list")
+end)
+
+test("a list heading starts at its first visible lazy row after a reference definition", function()
+  for _, prefix in ipairs { { "- ", "", "  " }, { "123) ", "\t", "     " }, { "- 2) ", "    ", "     " } } do
+    local content = build {
+      prefix[1] .. "[entry]: guide.md",
+      prefix[2] .. "Delivery",
+      prefix[3] .. "notes",
+      prefix[3] .. "---",
+      "",
+      "Read [entry] and [the heading](#delivery-notes).",
+    }
+    eq(headings(content), { { prefix[3] .. "## Delivery notes", 2 } }, "lazy title begins on its physical source row")
+    local first, last = unpack(content.link_metadata)
+    eq({ first.url, last.url }, { "guide.md", "#delivery-notes" }, "the reference and heading targets remain available")
+    eq(
+      content.source_line_map[Links.anchor_row(last.url, content) + 1],
+      2,
+      "the complete title resolves to its first visible line"
+    )
+  end
+end)
+
 test("quoted Setext underlines belong to the same list item as the heading", function()
   for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
     local content =

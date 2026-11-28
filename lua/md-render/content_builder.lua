@@ -1991,7 +1991,11 @@ local function strip_container_indent(lines)
       quoted.ancestor_prefix = item.scaffold .. string.rep(" ", item.column)
     else
       result[item.row], origin.column = item.content, item.column
-      indents[item.row] = string.rep(" ", item.column)
+      -- A lazy row can start the rendered heading after leading definitions disappear.
+      local indent = string.rep(" ", item.column)
+      for row = item.row, last do
+        indents[row] = indent
+      end
     end
   end
 
@@ -2337,7 +2341,7 @@ local function strip_container_indent(lines)
             origin.setext_level = underline
             if paragraph_item then expose_block_item(paragraph_item, i) end
             paragraph_column, paragraph_item = nil, nil
-          elseif opens_item or not paragraph_column or is_block_start(leaf, true) then
+          elseif not lazy_item and (opens_item or not paragraph_column or is_block_start(leaf, true)) then
             paragraph_column = not is_block_start(leaf, false) and leaf_column or nil
             paragraph_reference = leaf:match "^[ \t]*%[" and i or nil
             paragraph_item = opens_item

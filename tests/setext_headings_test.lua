@@ -187,6 +187,247 @@ test("explicit quotes keep heading rank, containers and consumed underline rows"
   eq(content.source_line_map[#content.lines], 3, "outside paragraph source row")
 end)
 
+test("an accepted Setext underline cannot supply a multiline reference destination", function()
+  for _, prefix in ipairs { "", "> " } do
+    for _, case in ipairs {
+      { "- ", "#handbook", 2 },
+      { "  --\t", "#handbook", 2 },
+      { "=\t", "#handbook", 1 },
+      { "+ ", "+" },
+      { "*\t", "*" },
+      { "1. ", "1." },
+      { "    -", "-" },
+      { "<->", "-" },
+      { "- item", "#handbook" },
+    } do
+      local content =
+        build { prefix .. "[manual]:", prefix .. case[1], "", "[Read][manual]", "", "[manual]: #handbook" }
+      local link = content.link_metadata[#content.link_metadata]
+      eq({ link.url, content.source_line_map[link.line + 1] }, { case[2], 4 }, "Read keeps its reference and source")
+      local heading = content.heading_anchors.manual
+      if case[3] then
+        eq(content.source_line_map[heading + 1], 1, "the physical label becomes the heading")
+        eq(#spans(content, "MdRenderH" .. case[3]), 1, "accepted Setext level")
+      else
+        eq(heading, nil, "the source has no Setext heading")
+      end
+    end
+  end
+end)
+
+test("item Setext headings accept reference definitions only at the paragraph start", function()
+  local preview = require "md-render.preview"
+  for _, prefix in ipairs {
+    { "> 10. ", ">     " },
+    { "> - - ", ">     " },
+    { "- > 10) ", "  >     " },
+    { "> 1. ", ">    " },
+    { "10. ", "    " },
+  } do
+    for _, definition_first in ipairs { false, true } do
+      local title, definition = "Approved", "[r]: #draft"
+      local source = {
+        prefix[1] .. (definition_first and definition or title),
+        prefix[2] .. (definition_first and title or definition),
+        prefix[2] .. "---",
+      }
+      vim.list_extend(source, { "", "[Release][r]", "", "[r]: #signed", "", "# Signed", "", "# Draft" })
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, source)
+      vim.bo[buf].filetype = "markdown"
+      vim.api.nvim_set_current_buf(buf)
+      preview.toggle { text_scale = false }
+      local s = assert(preview._toggle_sessions[buf])
+      local ok, err = pcall(function()
+        local heading = headings(s.content)[1]
+        eq(heading[1]:match "(#+ .*)$", definition_first and "## Approved" or "## Approved r: #draft", "heading text")
+        eq(heading[2], definition_first and 2 or 1, "first heading source row")
+        local row = s:source_to_rendered(5)
+        local col = assert(s.content.lines[row]:find("Release", 1, true)) - 1
+        eq(Links.at(s.buf, s.ns, row - 1, col), definition_first and "#draft" or "#signed", "body link")
+        vim.api.nvim_win_set_cursor(s.win, { row, col })
+        vim.api.nvim_feedkeys(vim.keycode "<CR>", "xt", false)
+        eq(s.content.source_line_map[vim.api.nvim_win_get_cursor(s.win)[1]], definition_first and 11 or 9, "Enter")
+      end)
+      preview.toggle()
+      vim.api.nvim_buf_delete(buf, { force = true })
+      assert(ok, err)
+    end
+  end
+end)
+
+test("lazy list text keeps its paragraph available for a later Setext underline", function()
+  for _, destination in ipairs { "===", "--", "guide.md", "#destination" } do
+    local content = build { "- [entry]:", destination, "  Operations handover", "  ---", "", "Read [entry]." }
+    eq(headings(content), { { "  ## Operations handover", 3 } }, "the heading starts after the consumed definition")
+    local link = assert(content.link_metadata[1])
+    eq(
+      { link.url, content.source_line_map[link.line + 1] },
+      { destination, 6 },
+      "the reference keeps its target and source"
+    )
+  end
+  for _, marker in ipairs { "===", "--" } do
+    local content = build { "- Step one", marker, "  then step two", "  ---" }
+    eq(
+      headings(content),
+      { { "  ## Step one " .. marker .. " then step two", 1 } },
+      "lazy text remains inside the item heading"
+    )
+  end
+  local long = build { "12345) Step one", "\t===", "       then step two", "       ---" }
+  eq(
+    headings(long)[1][1]:match "(## .*)$",
+    "## Step one === then step two",
+    "a tab can omit part of a wide item margin"
+  )
+  local outside = build { "- Step one", "---", "  then step two", "  ---" }
+  eq(headings(outside), { { "## then step two", 3 } }, "an unindented thematic break ends the list")
+end)
+
+test("a list heading starts at its first visible lazy row after a reference definition", function()
+  for _, prefix in ipairs { { "- ", "", "  " }, { "123) ", "\t", "     " }, { "- 2) ", "    ", "     " } } do
+    local content = build {
+      prefix[1] .. "[entry]: guide.md",
+      prefix[2] .. "Delivery",
+      prefix[3] .. "notes",
+      prefix[3] .. "---",
+      "",
+      "Read [entry] and [the heading](#delivery-notes).",
+    }
+    eq(headings(content), { { prefix[3] .. "## Delivery notes", 2 } }, "lazy title begins on its physical source row")
+    local first, last = unpack(content.link_metadata)
+    eq({ first.url, last.url }, { "guide.md", "#delivery-notes" }, "the reference and heading targets remain available")
+    eq(
+      content.source_line_map[Links.anchor_row(last.url, content) + 1],
+      2,
+      "the complete title resolves to its first visible line"
+    )
+  end
+end)
+
+test("definitions leave an otherwise titleless underline in its paragraph", function()
+  for _, prefix in ipairs { { "", "" }, { "- ", "  " }, { "> - ", ">   " } } do
+    for _, marker in ipairs { "---", "-" } do
+      local content = build {
+        prefix[1] .. "[r]: guide.md",
+        prefix[2] .. marker,
+        prefix[2] .. "Operations handover",
+        prefix[2] .. "---",
+        "",
+        "Read [r].",
+      }
+      local heading = assert(headings(content)[1])
+      eq({ heading[1]:match "(## .*)$", heading[2] }, { "## " .. marker .. " Operations handover", 2 }, "title and row")
+      eq(content.source_line_map[Links.anchor_row("#" .. marker .. "-operations-handover", content) + 1], 2, "anchor")
+      eq(content.link_metadata[1].url, "guide.md", "reference target")
+    end
+  end
+  eq(build({ "[r]: /ok", "---" }).lines, { "---" }, "the marker alone is visible paragraph text")
+  for _, source in ipairs { { "[r]: /ok", "", "---" }, { "- [r]: /ok", "---" } } do
+    local content = build(source)
+    eq(content.lines[#content.lines], string.rep("─", 60), "a blank or an item exit permits a real rule")
+  end
+end)
+
+test("indented text after a definition stays in the same physical paragraph", function()
+  local content = build { "[r]: /ok", "    Delivery [r]", "notes", "---" }
+  eq(headings(content), { { "## Delivery r notes", 2 } }, "four extra columns cannot interrupt the paragraph")
+  eq(content.link_metadata[1].url, "/ok", "the heading contains a resolved reference")
+  content = build { "[r]: /ok", "    Delivery", "[late]: /ignored", "", "Read [r] and [late]." }
+  eq(#content.link_metadata, 1, "a later definition spelling remains part of the visible paragraph")
+  eq(content.link_metadata[1].url, "/ok", "only the initial definition resolves")
+  content = build { "[r]: /ok", "", "    Delivery [r]", "" }
+  eq(#content.link_metadata, 0, "an intervening blank permits real indented code")
+  assert(vim.tbl_contains(content.lines, "Delivery [r]"), "the code displays its literal brackets")
+end)
+
+test("a Setext title uses the list role of its physical source", function()
+  for _, case in ipairs { { "2. Duty", "2-duty" }, { "- Duty", "--duty" }, { "- [x] Duty", "--x-duty" } } do
+    local content = build { "[rota]: handoff.md", "    " .. case[1], "Shift guide", "---", "", "Read [rota]." }
+    eq(headings(content), { { "## " .. case[1] .. " Shift guide", 2 } }, "a marker spelling can begin a title")
+    eq(content.source_line_map[Links.anchor_row("#" .. case[2] .. "-shift-guide", content) + 1], 2, "title anchor")
+    eq(content.link_metadata[1].url, "handoff.md", "the initial definition resolves")
+  end
+  local separate = build { "[rota]: handoff.md", "", "    2. Duty", "Shift guide", "---" }
+  eq(headings(separate), { { "## Shift guide", 4 } }, "an intervening blank permits indented code")
+end)
+
+test("a physical block in a quoted list ends before the next heading", function()
+  for _, rule in ipairs { "***", "_ _ _", "- - -" } do
+    local content = build { "> - [rota]: handoff.md", ">     " .. rule, ">   Shift guide", ">   ---" }
+    eq(headings(content), { { "│ ## Shift guide", 3 } }, "the recognized quoted rule ends before the title")
+    eq(content.source_line_map[content.heading_anchors["shift-guide"] + 1], 3, "the heading owns its source")
+  end
+end)
+
+test("an accepted quoted paragraph can begin with an indented fence spelling", function()
+  for _, marker in ipairs { "~~~", "```" } do
+    local function source(indent)
+      return { "> - [r]: /ok", ">   " .. indent .. marker .. "text", ">   Shift guide", ">   ---" }
+    end
+    local content = build(source "\t")
+    local title = assert(headings(content)[1])
+    eq({ title[1]:match "(## .*)$", title[2] }, { "## " .. marker .. "text Shift guide", 2 }, "quoted title")
+    eq(headings(build(source "")), {}, "a genuine fence owns the subsequent rows")
+  end
+end)
+
+test("quoted Setext underlines belong to the same list item as the heading", function()
+  for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
+    local content =
+      build { "- Parent", "  - Child", "  > Recovery", case[1], "", "[Read](#recovery)", "", "# Recovery" }
+    local row = assert(content.heading_anchors.recovery) + 1
+    eq(content.source_line_map[row], case[2], "the link reaches the first physical Recovery heading")
+  end
+end)
+
+test("a Setext underline closes its paragraph before a possible GFM table delimiter", function()
+  for _, prefix in ipairs { { "", "" }, { "> ", "> " }, { "- ", "  " }, { "> - ", ">   " }, { "- > ", "  > " } } do
+    for _, underline in ipairs { "====", "-", "--", "---" } do
+      local content = build {
+        prefix[1] .. "Plan",
+        prefix[2] .. underline,
+        prefix[2] .. "| --- |",
+        prefix[2] .. "Deploy [Runbook](#desk) | [Backup](#desk)",
+        "",
+        "# Desk",
+      }
+      local heading = assert(content.heading_anchors.plan, "the paragraph becomes a heading")
+      eq(content.source_line_map[heading + 1], 1, "heading source")
+      eq(content.table_lines, {}, "the underline cannot start a second block")
+      eq(#content.link_metadata, 2, "both ordinary paragraph links stay visible")
+      for _, link in ipairs(content.link_metadata) do
+        eq(link.url, "#desk", "link target")
+      end
+    end
+  end
+end)
+
+test("a Setext-looking row can belong to a real table", function()
+  for _, case in ipairs {
+    { { "====", "| --- |" }, "", 1 },
+    { { "> Plan", "====", "> | --- |" }, "> ", 2 },
+    { { "> - Plan", "> ====", ">   | --- |" }, ">   ", 2 },
+    { { "Plan", "    ====", "| --- |" }, "", 2 },
+    { { "[r]:", "/guide", "---", "| --- |" }, "", 3 },
+    { { "> [r]: /guide", "> --", "> | --- |" }, "> ", 2 },
+    { { "Plan", "====", "| --- |", "| :- |" }, "", 3 },
+    { { "Heading", "| --- |", "====", "| --- |" }, "", 1 },
+  } do
+    local source, prefix, first = unpack(case)
+    source[#source + 1] = prefix .. "Deploy [Runbook](#desk) | [Extra](#extra)"
+    local content, rows = build(source), {}
+    for row, src in ipairs(content.source_line_map) do
+      if content.table_lines[row - 1] then rows[#rows + 1] = src end
+    end
+    eq(rows[1], first, "the table keeps its own header")
+    eq(rows[#rows], #source, "the final body row stays in the table")
+    eq(#content.link_metadata, 1, "the one-column table drops only its excess cell")
+    eq(content.link_metadata[1].url, "#desk", "the retained cell has its original link")
+  end
+end)
+
 local rich = "**粗體** [連結](https://example.invalid/a?x=1&amp;y=2) #"
 test("Setext title keeps exact Unicode inline ranges and literal closing hashes", function()
   local semantic = markdown.render(rich, nil, nil, nil, nil, true, { semantic = true })

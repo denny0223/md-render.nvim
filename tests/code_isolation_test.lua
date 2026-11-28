@@ -712,9 +712,71 @@ do
   local c = build { "> $$", "> ```lua", "> local a = 1", "> ```", "> $$" }
   assert_eq(c.lines, { "│ $$", "│ local a = 1", "│ $$" }, "quoted math delimiters remain ordinary quote text")
   assert_eq(c.code_blocks[1].source_lines, { "local a = 1" }, "quoted literal math markers do not swallow code")
+  for _, item in ipairs {
+    { "> 10) Steps" },
+    { "> 10) H | T", ">     --- | ---", ">     north | detail" },
+  } do
+    local source = vim.list_extend({ "> list", ">", "> $$" }, item)
+    local body = #source + 2
+    vim.list_extend(source, { ">     ```md", ">     > [literal](#draft)", ">     ```", "", "# Draft" })
+    local quoted = build(source)
+    local block = assert(quoted.code_blocks[1], "the item owns its fenced example")
+    assert_eq(block.source_lines, { "> [literal](#draft)" }, "the child's quote and Markdown link stay literal")
+    assert_eq(quoted.source_line_map[block.start_line + 1], body, "the code maps to its actual body")
+    assert_eq(quoted.lines[block.start_line + 1], "│     > [literal](#draft)", "the code stays at the item margin")
+    assert_eq(quoted.link_metadata, {}, "the code example has no active destination")
+  end
   c = build { "```lua", "$$", "1. first", "1. second", "```", "[r]: /x", "", "[r]" }
   assert_eq(c.code_blocks[1].source_lines, { "$$", "1. first", "1. second" }, "fenced code owns its math-looking text")
   assert_eq(c.lines[#c.lines], "r", "math-looking code cannot mask the following reference")
+end
+
+do
+  local c = build {
+    "> $$",
+    "> first",
+    "> second",
+    ">",
+    "> - item",
+    ">   continuation",
+    ">",
+    "> [guide]: #target",
+    "> ```lua",
+    "> [hidden]: #wrong",
+    "> ```",
+    "> $$",
+    "",
+    "[guide] [hidden]",
+  }
+  assert_eq(c.lines, {
+    "│ $$",
+    "│ first second",
+    "│ ",
+    "│ • item continuation",
+    "│ ",
+    "│ [hidden]: #wrong",
+    "│ $$",
+    "",
+    "guide [hidden]",
+  }, "quoted dollar markers preserve paragraphs, lists, definitions and fenced code")
+  assert_eq(c.code_blocks[1].source_lines, { "[hidden]: #wrong" }, "the fence owns its definition-looking text")
+  assert_eq(#c.link_metadata, 1, "only the quoted definition outside code resolves")
+  assert_eq(c.link_metadata[1] and c.link_metadata[1].url, "#target", "the quoted definition retains its target")
+end
+
+do
+  local c = build { "> $$", "> ```lua", "> $$", "> ```", "> A|B", "> -|-", "> x|y", "> $$", "> A|B", "> -|-", "> x|y" }
+  local table_sources = {}
+  for row, source in ipairs(c.source_line_map) do
+    if c.table_lines[row - 1] then table_sources[#table_sources + 1] = source end
+  end
+  assert_eq(c.code_blocks[1].source_lines, { "$$" }, "dollar markers inside quoted code stay literal")
+  assert_eq(
+    { c.lines[3], c.lines[4], c.lines[5] },
+    { "│ A|B", "│ -|-", "│ x|y" },
+    "table-shaped rows stay literal"
+  )
+  assert_eq(table_sources, { 9, 10, 11 }, "only the dollar marker outside code re-enables tables")
 end
 
 -- Quoted list fences use the item's content column, even when it exceeds
@@ -1311,6 +1373,39 @@ do
   assert(ok, err)
 end
 
+-- A fence inside a list's child quote consumes just that quote on each row.
+for _, case in ipairs {
+  { { "> - steps" }, "> ", "  " },
+  { { "> - outer", ">   > 10) steps" }, ">   > ", "    " },
+} do
+  local source, parent, margin = unpack(case)
+  local prefix = parent .. margin
+  local body = { "> [demo](#target)", "- [demo](#target)", "A|B", "-|-", "[guide]: #draft", "\t> keep tab\t" }
+  source[#source + 1] = prefix .. "  > ```md"
+  local rows = {}
+  for i, payload in ipairs(body) do
+    source[#source + 1] = prefix .. string.rep(" ", i % 4) .. "> " .. payload
+    rows[i] = #source
+  end
+  source[#source + 1] = prefix .. " >\t```"
+  local outside = #source + 1
+  vim.list_extend(source, { parent .. "> [guide]", "", "[guide]: #published" })
+  local c = build(source)
+  local block = c.code_blocks[1]
+  assert_eq(#c.code_blocks, 1, "one fence owns the entire nested quote sample")
+  assert_eq(block and block.source_lines, body, "literal quote, list, table and tab bytes stay in the fence")
+  assert_eq(
+    block and vim.list_slice(c.source_line_map, block.start_line + 1, block.end_line + 1),
+    rows,
+    "each literal row keeps its physical source line"
+  )
+  assert_eq(c.table_lines, {}, "a literal delimiter cannot create a table")
+  local links = vim.tbl_map(function(link)
+    return { c.source_line_map[link.line + 1], link.url }
+  end, c.link_metadata)
+  assert_eq(links, { { outside, "#published" } }, "only the reference outside the fence is active")
+end
+
 -- A marked blank may omit its list indent, but cannot change quote ancestry.
 do
   local cases = {
@@ -1356,8 +1451,9 @@ do
       link_source = 7,
     },
     {
+      -- The bare outer marker ends the fence's quote. Item 3 still owns the next indented quote.
       source = { "> 3. > ```lua", ">    > old", ">", ">    > [real]: /safe", ">    >", ">    > [real]" },
-      lines = { "│ 3. ", "│    │ old", "│ ", "│ │ ", "│ │ real" },
+      lines = { "│ 3. ", "│    │ old", "│    ", "│    │ ", "│    │ real" },
       rows = { 1, 2, 3, 5, 6 },
       blocks = { { "old" } },
       link_source = 6,

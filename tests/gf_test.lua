@@ -1060,6 +1060,78 @@ for _, mode in ipairs { "float", "tab" } do
   eq(vim.api.nvim_win_get_cursor(close_source_win)[1], line, mode .. " syncs source cursor on close")
 end
 
+do
+  local pipe = { "> A|B", "> -|-", "> |", "> X|Y|[pager](#p)", "", "# P" }
+  local joined = { "lead [far", "pager](#p) tail", "", "# P" }
+  local hard = { "lead  ", "words [pager](#p)", "", "# P" }
+  local details = {
+    "---",
+    "title: Demo",
+    "---",
+    "<details open>",
+    "<summary>Docs</summary>",
+    "",
+    "lead",
+    "words [pager](#p)",
+    "",
+    "</details>",
+    "",
+    "# P",
+  }
+  -- A row keeps the source of its first visible byte. Only its active link
+  -- can give a more precise source when the reader closes the preview.
+  for _, case in ipairs {
+    { "tab", pipe, 60, "pager", 3, 4, true },
+    { "tab", pipe, 60, "X|Y", 3, 3 },
+    { "tab", pipe, 14, "pager", 4, 4, true },
+    { "tab", joined, 60, "far", 1, 1, true },
+    { "float", joined, 60, "pager", 1, 2, true },
+    { "toggle", joined, 60, "pager", 1, 2, true },
+    { "tab", joined, 60, "pager", 1, 1, false, 5 }, -- space immediately after the link
+    { "tab", joined, 14, "pager", 2, 2, true },
+    { "tab", hard, 60, "pager", 2, 2, true },
+    { "tab", details, 60, "pager", 7, 8, true },
+  } do
+    local mode, lines, width, text, row_owner, cursor_owner, jump, offset = unpack(case)
+    local _, source, _, win, render = open(mode, lines, { max_width = width, text_scale = false })
+    local session = preview._sessions[render]
+    local tick = vim.api.nvim_buf_get_changedtick(source)
+    local row = vim.fn.search([[\C\V]] .. text, "cw")
+    assert(row > 0, text)
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    cursor[2] = cursor[2] + (offset or 0)
+    vim.api.nvim_win_set_cursor(win, cursor)
+    eq(session:rendered_to_source(row), row_owner, "row mapping retains its first source")
+    if mode == "float" then
+      for _, pos in ipairs { cursor[2], 0, cursor[2] } do
+        vim.api.nvim_win_set_cursor(win, { row, pos })
+        vim.api.nvim_exec_autocmds("CursorMoved", { buffer = render })
+        local position = ("%d/%d"):format(pos == 0 and row_owner or cursor_owner, #lines)
+        local footer = vim.api.nvim_win_get_config(win).footer
+        local shows_position = vim.iter(footer):any(function(chunk)
+          return chunk[1] == position
+        end)
+        eq(shows_position, true, "float footer shows " .. position)
+      end
+    end
+    if width == 14 or lines == hard then eq(session.content.link_sources, nil, "row already owns the whole label") end
+    if jump then
+      feed "<CR>"
+      eq(vim.trim(vim.api.nvim_get_current_line()), "# P", "Enter opens target")
+      feed "<C-o>"
+      eq(vim.api.nvim_win_get_cursor(win), cursor, "Ctrl-O returns to the label byte")
+    end
+    if mode == "toggle" then
+      preview.toggle()
+    else
+      feed "<Esc>"
+    end
+    eq(vim.api.nvim_get_current_buf(), source, "return to original file")
+    eq(vim.fn.line ".", cursor_owner, "cursor maps to the visible link source")
+    eq(vim.api.nvim_buf_get_changedtick(source), tick, "return preserves source bytes")
+  end
+end
+
 -- Same-window history remains native. A handoff to the original editor seeds
 -- only the immediately preceding render; it does not import the old window's list.
 for _, mode in ipairs { "toggle", "split", "float", "tab" } do

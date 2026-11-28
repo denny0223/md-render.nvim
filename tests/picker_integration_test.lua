@@ -30,6 +30,27 @@ local function expected_row(content, line)
   end
   return #content.source_line_map
 end
+local table_file = "tests/fixtures/picker-table.md"
+local function assert_table_hits(winid, select_hit)
+  vim.api.nvim_win_set_config(winid, { height = 1, width = 48 })
+  for _, hit in ipairs {
+    { 3, "Report" },
+    { 4, "─" },
+    { 5, "Harbor" },
+    { 7, "Standalone" },
+    { 9, "Monday" },
+    { 11, "Closing" },
+    { 14, "Ledger" },
+    { 15, "Shift board" },
+    { 18, "Daybook" },
+  } do
+    select_hit(hit[1])
+    local visible = vim.api.nvim_win_call(winid, function()
+      return vim.fn.getline(vim.fn.line "w0")
+    end)
+    assert(visible:find(hit[2], 1, true), ("source line %d showed %q, expected %s"):format(hit[1], visible, hit[2]))
+  end
+end
 local function assert_media_header(winid, content, backend)
   local bufnr, header = vim.api.nvim_win_get_buf(winid), content.lines[1]
   assert(
@@ -160,6 +181,13 @@ if has_telescope then
     return #rendered == count + 1
   end)
   assert_media_header(narrow_win, rendered[#rendered].content, "real Telescope")
+  assert_table_hits(narrow_win, function(line)
+    count = #rendered
+    real:preview({ path = table_file, lnum = line }, { layout = { preview = { winid = narrow_win } } })
+    wait_for(function()
+      return #rendered == count + 1
+    end)
+  end)
   vim.api.nvim_win_close(narrow_win, true)
   vim.bo[caller_buf].tabstop = saved_tabstop
 
@@ -473,6 +501,11 @@ if snacks_path and snacks_path ~= "" then
   end)
   assert_media_header(ctx.win, rendered[#rendered].content, "real Snacks after refresh")
   vim.bo[caller_buf].tabstop = saved_tabstop
+  assert_table_hits(ctx.win, function(line)
+    ctx.item = { cwd = vim.fn.getcwd(), file = table_file, pos = { line, 0 } }
+    preview.item = ctx.item
+    native(ctx)
+  end)
   window:destroy()
   print "Real Snacks dependency: layout refresh, native filesize warning and binary preview OK"
 else

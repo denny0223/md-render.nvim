@@ -60,10 +60,14 @@
 ---@field highlights MdRender.LineHighlight[]
 ---@field highlight_ns? integer namespace containing the rendered Markdown styles
 ---@field link_metadata MdRender.LinkMetadata[]
+---@field paragraph_link_starts? table<integer, integer> first link_metadata index per rendered row of a joined paragraph
+---@field link_sources? table<integer, MdRender.SourceMap> per-link byte maps when its rendered row has another source
 ---@field code_blocks MdRender.CodeBlock[]
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean> table rows (0-indexed) requiring intact borders
+---@field preferred_source_rows? table<integer, integer> first rendered row containing the heading or table header for a physical source row (both 1-based)
+---@field html_table_owners? table<integer, boolean> source rows shared by a whole converted HTML table
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
 ---@field heading_layouts table<string, table> shared image layouts
@@ -74,7 +78,9 @@
 ---@field heading_lines table<integer, boolean> heading rows with ordered styles (0-indexed)
 ---@field heading_starts table<integer, boolean> first rendered row of every heading (0-indexed)
 ---@field heading_labels? table<integer, string> complete outline labels keyed by first rendered row (0-indexed)
----@field heading_positions table<integer, {byte: integer, col: integer, length: integer}> heading byte ranges (1-indexed rows)
+---@field heading_positions table<integer, {byte: integer, col: integer, length: integer, sources?: MdRender.SourceMap}> heading byte ranges (1-indexed rows)
+---@field footnote_rows? table<integer, integer> rendered definition row indexed by physical source, both 1-based
+---@field reordered_footnote_start? integer first rendered footer row when definitions move out of source order
 ---@field footnote_anchors table<string, integer> anchor name → 0-indexed line number
 ---@field heading_anchors table<string, integer> heading slug → 0-indexed line number
 ---@field dynamic_media? boolean graphics support when media layout consulted it
@@ -92,8 +98,12 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean>
+---@field preferred_source_rows? table<integer, integer>
+---@field html_table_owners? table<integer, boolean>
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
+---@field footnote_rows? table<integer, integer> rendered definition row indexed by physical source, both 1-based
+---@field reordered_footnote_start? integer first rendered footer row when definitions move out of source order
 ---@field footnote_anchors table<string, integer>
 ---@field dynamic_media? boolean graphics support when media layout consulted it
 ---@field paragraph_rows table<integer, integer> first rendered row of each independently renderable paragraph, indexed by source row
@@ -167,10 +177,14 @@ function ContentBuilder:result()
     lines = self.lines,
     highlights = self.highlights,
     link_metadata = self.link_metadata,
+    paragraph_link_starts = self.paragraph_link_starts,
+    link_sources = self.link_sources,
     code_blocks = self.code_blocks,
     callout_folds = self.callout_folds,
     expandable_regions = self.expandable_regions,
     table_lines = self.table_lines,
+    preferred_source_rows = self.preferred_source_rows,
+    html_table_owners = self.html_table_owners,
     image_placements = self.image_placements,
     text_placements = self.text_placements,
     heading_layouts = self.heading_layouts,
@@ -182,6 +196,8 @@ function ContentBuilder:result()
     heading_labels = self.heading_labels,
     heading_positions = self.heading_positions,
     footnote_anchors = self.footnote_anchors,
+    footnote_rows = self.footnote_rows,
+    reordered_footnote_start = self.reordered_footnote_start,
     heading_anchors = heading_anchors,
     paragraph_rows = self.paragraph_rows,
     dynamic_media = self.dynamic_media,
@@ -247,6 +263,7 @@ local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
 local html_block = require "md-render.html_block"
 local inline = require "md-render.inline"
+local SourceMap = require "md-render.source_map"
 
 local wrap_words = wrap_mod.wrap_words
 
@@ -356,6 +373,21 @@ local function distribute_highlights(
 end
 
 local function add_rendered_link(self, entry)
+  local source = entry.source
+  if source then
+    entry.source = nil
+    local row = entry.line + 1
+    local index = #self.link_metadata + 1
+    self.paragraph_link_starts = self.paragraph_link_starts or {}
+    self.paragraph_link_starts[row] = self.paragraph_link_starts[row] or index
+    for _, run in ipairs(source.runs) do
+      if run.col < source.length and run.source_line ~= self.source_line_map[row] then
+        self.link_sources = self.link_sources or {}
+        self.link_sources[index] = source
+        break
+      end
+    end
+  end
   if entry.footnote_label then
     local anchor = "footnote-ref-" .. entry.footnote_label
     self.footnote_anchors[anchor] = self.footnote_anchors[anchor] or entry.line
@@ -409,6 +441,10 @@ local function distribute_links(
           col_start = local_start + prefix_len + lm_len,
           col_end = local_end + prefix_len + lm_len,
           url = link.url,
+          source = md_links._source_map and md_links._source_map:slice(
+            line_start_pos + local_start + content_offset,
+            line_start_pos + local_end + content_offset
+          ),
           footnote_label = link.footnote_label,
         })
         per_line[idx] = entries
@@ -578,71 +614,45 @@ function ContentBuilder:add_simple_markdown(rendered_text, md_highlights, md_lin
       col_start = link.col_start + #indent,
       col_end = link.col_end + #indent,
       url = link.url,
+      source = md_links._source_map and md_links._source_map:slice(link.col_start, link.col_end),
       footnote_label = link.footnote_label,
     })
   end
 end
 
---- Add a table block with highlights and links
+local markdown_table = require "md-render.markdown_table"
+
 ---@param self MdRender.ContentBuilder
----@param table_lines string[]
----@param indent string
----@param max_width integer
----@param repo_base_url? string
----@param autolinks? MdRender.Autolink[]
----@param buf_dir? string
----@param per_row_source? boolean When true (markdown pipe tables), each
----   rendered line gets its source attribution from the corresponding
----   source row offset. When false/nil (HTML tables, where the source
----   isn't a per-row enumeration), all rows inherit the caller's
----   _current_source_line as-is.
----@param ref_links? table<string, string> normalized document labels to URLs
----@param raw_html? boolean
----@param footnote_map? table<string, integer>
-function ContentBuilder:add_table(
-  table_lines,
-  indent,
-  max_width,
-  repo_base_url,
-  autolinks,
-  buf_dir,
-  per_row_source,
-  ref_links,
-  raw_html,
-  footnote_map
-)
-  local markdown_table = require "md-render.markdown_table"
-  local parsed = markdown_table.parse(table_lines, repo_base_url, autolinks, ref_links, raw_html, footnote_map)
-  if not parsed then
-    -- Fallback: render each line as markdown
-    for _, line in ipairs(table_lines) do
-      self:add_markdown_line(
-        line,
-        indent,
-        max_width,
-        repo_base_url,
-        autolinks,
-        ref_links,
-        footnote_map,
-        nil,
-        { raw_html = raw_html }
-      )
-    end
-    return
-  end
+---@param parsed MdRender.MarkdownTable.ParsedTable
+---@param layout? { quote_col?: integer, alert_hl?: string, max_rows: integer } Quote-prefix byte offset, optional alert highlight and remaining rows.
+local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_row_source, layout)
   local lines, per_line_hls, per_line_links, tbl_image_placements, src_offsets, dynamic_media =
-    markdown_table.render(parsed, indent, max_width, buf_dir)
+    markdown_table.render(parsed, indent, max_width, buf_dir, layout and layout.max_rows)
   record_media_support(self, dynamic_media)
   local base_line = #self.lines
-  -- For pipe tables, table_lines[i] corresponds to source line
-  -- (caller's _current_source_line + i - 1). Use the offset returned by
-  -- render to stamp each emitted line at the right source row.
+  -- Each pipe-table offset is relative to the header's physical source row.
+  -- Text wraps and image placeholders can share the same offset.
   local saved_src_line = self._current_source_line
-  for i, line in ipairs(lines) do
+  if not per_row_source then
+    self.html_table_owners = self.html_table_owners or {}
+    self.html_table_owners[saved_src_line] = true
+  elseif src_offsets[1] == 0 and self.source_line_map[base_line] == saved_src_line then
+    -- A list marker or spacer precedes the visible cells on the same physical line.
+    self.preferred_source_rows = self.preferred_source_rows or {}
+    self.preferred_source_rows[saved_src_line] = base_line + 1
+  end
+  for i = 1, #lines do
     if per_row_source and src_offsets and src_offsets[i] then
       self._current_source_line = saved_src_line + src_offsets[i]
     end
-    self:add_line(line, #per_line_hls[i] > 0 and per_line_hls[i] or nil)
+    local groups = per_line_hls[i]
+    if layout and layout.quote_col then
+      table.insert(groups, 1, { col = layout.quote_col, end_col = #indent, hl = layout.alert_hl or "FloatBorder" })
+      if layout.alert_hl then
+        table.insert(groups, { col = 0, end_col = -1, hl = layout.alert_hl .. "Bg", hl_eol = true })
+      end
+    end
+    self:add_line(lines[i], #groups > 0 and groups or nil)
     self.table_lines[#self.lines - 1] = true
     for _, link in ipairs(per_line_links[i] or {}) do
       add_rendered_link(self, {
@@ -676,6 +686,55 @@ function ContentBuilder:add_table(
       })
     end
   end
+end
+
+--- Add a table block with highlights and links
+---@param self MdRender.ContentBuilder
+---@param table_lines string[]
+---@param indent string
+---@param max_width integer
+---@param repo_base_url? string
+---@param autolinks? MdRender.Autolink[]
+---@param buf_dir? string
+---@param per_row_source? boolean When true (markdown pipe tables), each
+---   rendered line gets its source attribution from the corresponding
+---   source row offset. When false/nil (HTML tables, where the source
+---   isn't a per-row enumeration), all rows inherit the caller's
+---   _current_source_line as-is.
+---@param ref_links? table<string, string> normalized document labels to URLs
+---@param raw_html? boolean
+---@param footnote_map? table<string, integer>
+function ContentBuilder:add_table(
+  table_lines,
+  indent,
+  max_width,
+  repo_base_url,
+  autolinks,
+  buf_dir,
+  per_row_source,
+  ref_links,
+  raw_html,
+  footnote_map
+)
+  local parsed = markdown_table.parse(table_lines, repo_base_url, autolinks, ref_links, raw_html, footnote_map)
+  if not parsed then
+    -- Fallback: render each line as markdown
+    for _, line in ipairs(table_lines) do
+      self:add_markdown_line(
+        line,
+        indent,
+        max_width,
+        repo_base_url,
+        autolinks,
+        ref_links,
+        footnote_map,
+        nil,
+        { raw_html = raw_html }
+      )
+    end
+    return
+  end
+  add_parsed_table(self, parsed, indent, max_width, buf_dir, per_row_source)
 end
 
 --- Emit an image/video header line (icon + display name) with wrapping.
@@ -753,7 +812,9 @@ end
 --- than leaving it at plain size.
 local MIN_SCALED_HEADING_WIDTH = 12
 
-local parse_atx_heading = require("md-render.markdown").parse_atx_heading
+local Markdown = require "md-render.markdown"
+local parse_atx_heading = Markdown.parse_atx_heading
+local is_thematic_break = Markdown.is_thematic_break
 
 --- How to draw a source line's heading, and the width its text has to wrap to
 --- in order to fit once scaled. Returns nil when the heading must stay plain.
@@ -1026,6 +1087,15 @@ function ContentBuilder:add_markdown_line(
       source_lines and #source_lines > 1
     )
 
+  if source_runs and #md_links > 0 and not heading_content then
+    local absolute = {}
+    for i, run in ipairs(source_runs) do
+      absolute[i] =
+        { col = run.col, source_line = self._current_source_line + source_lines[run.source_line] - source_lines[1] }
+    end
+    md_links._source_map = SourceMap.from_runs(#rendered_text, absolute)
+  end
+
   local quote_prefix = ""
   if special_type == "blockquote" then
     if block_context and block_context.quote_prefix then
@@ -1166,20 +1236,40 @@ function ContentBuilder:add_markdown_line(
       self.heading_anchors[slug] = lines_before_fn
     end
     local offset = 0
+    local origin = self._current_source_line
+    local icon = markdown.heading_icon_prefix(level)
+    local sources = source_runs and SourceMap.from_runs(#heading_quote + #heading_text, source_runs)
+    self.preferred_source_rows = self.preferred_source_rows or {}
     for row = lines_before_fn, #self.lines - 1 do
       local line = self.lines[row + 1]
       if row == lines_before_fn or line ~= "" then
         self.heading_lines[row] = true
-        local prefix = row == lines_before_fn and (indent .. plain_prefix .. markdown.heading_icon_prefix(level))
+        local prefix = row == lines_before_fn and (indent .. plain_prefix .. icon)
           or (indent .. (line:sub(#indent + 1):match "^%s*" or ""))
         local fragment = line:sub(#prefix + 1)
         local first = heading_text:find(fragment, offset + 1, true)
         if first and fragment ~= "" then
-          self.heading_positions[row + 1] = { byte = first - 1, col = #prefix, length = #fragment }
+          local position = { byte = first - 1, col = #prefix, length = #fragment }
+          self.heading_positions[row + 1] = position
+          if sources then
+            -- The inline source map still includes the quote prefix stripped from the title.
+            local start = #heading_quote + position.byte
+            position.sources = sources:slice(start, start + position.length)
+            for _, run in ipairs(position.sources.runs) do
+              run.source_line = origin + source_lines[run.source_line] - source_lines[1]
+              if run.col < position.length then
+                self.preferred_source_rows[run.source_line] = self.preferred_source_rows[run.source_line] or row + 1
+              end
+            end
+          else
+            self.preferred_source_rows[origin] = self.preferred_source_rows[origin] or row + 1
+          end
           offset = first - 1 + #fragment
         end
       end
     end
+    -- Empty titles keep their outline row even when there is no text fragment.
+    self.preferred_source_rows[origin] = self.preferred_source_rows[origin] or lines_before_fn + 1
     if level <= 2 then
       local char = plain_heading and level == 1 and "═" or "─"
       local rule = indent
@@ -1202,6 +1292,10 @@ function ContentBuilder:add_markdown_line(
   return alert_type, fold_mod
 end
 
+local function alert_highlight(alert_type)
+  return "MdRenderAlert" .. alert_type:sub(1, 1) .. alert_type:sub(2):lower()
+end
+
 --- Apply alert styling to lines added between lines_before and current line count
 ---@param self MdRender.ContentBuilder
 ---@param lines_before integer Line count before adding the alert line(s)
@@ -1209,7 +1303,7 @@ end
 ---@param alert_type string Alert type key (e.g. "NOTE", "WARNING")
 ---@param is_header boolean Whether this is the alert header line (with icon+label)
 function ContentBuilder:apply_alert_styling(lines_before, lines_after, alert_type, is_header)
-  local alert_hl = "MdRenderAlert" .. alert_type:sub(1, 1) .. alert_type:sub(2):lower()
+  local alert_hl = alert_highlight(alert_type)
   local alert_bg_hl = alert_hl .. "Bg"
 
   for _, hl_info in ipairs(self.highlights) do
@@ -1271,22 +1365,6 @@ function ContentBuilder:add_fold_indicator(line_idx, is_collapsed)
 
   -- Append indicator at the end of the line (no highlight shifts needed)
   self.lines[line_idx + 1] = line .. indicator
-end
-
---- Render a markdown document into the builder.
---- This is the shared rendering loop used by both PR body rendering and markdown preview.
----@param self MdRender.ContentBuilder
----@param lines string[] Pre-processed lines (already renumbered and cleaned)
----@param opts? MdRender.RenderDocumentOpts
---- Check if a line is a Markdown thematic break (---, ***, ___, etc.)
----@param line string
----@return boolean
-local function is_thematic_break(line)
-  local stripped = line:gsub("%s", "")
-  if #stripped < 3 then return false end
-  local ch = stripped:sub(1, 1)
-  if ch ~= "-" and ch ~= "*" and ch ~= "_" then return false end
-  return stripped == string.rep(ch, #stripped)
 end
 
 -- Display readers consume the same complete tokens as the inline scanner.
@@ -1627,7 +1705,6 @@ local function html_table_to_pipe(html_lines)
   return result
 end
 
-local Markdown = require "md-render.markdown"
 local is_block_start = Markdown.is_block_start
 
 --- Check if a line opens a list item (bullet or ordered).
@@ -1638,8 +1715,6 @@ local is_block_start = Markdown.is_block_start
 local function is_list_item(line, in_paragraph)
   return Markdown.list_marker_type(line, in_paragraph) ~= nil and not is_thematic_break(line)
 end
-
-local markdown_table = require "md-render.markdown_table"
 
 --- Remove up to `n` leading spaces from a line (CommonMark dedents fenced
 --- code content by the opening fence's indent, no further).
@@ -1699,13 +1774,21 @@ local function list_content_column(line, column, in_paragraph)
   return #ws + #marker + (gap_width > 0 and gap_width <= 4 and gap_width or 1), content
 end
 
+-- A lookahead may inspect a dedent without closing any of the open items.
+local function list_ancestor_column(item_cols, ws)
+  for depth = #item_cols, 1, -1 do
+    if ws >= item_cols[depth] then return item_cols[depth], depth end
+  end
+  return 0, 0
+end
+
 --- Track the real content columns of open list items, before inspecting fences.
 local function list_container_column(line, item_cols, column, paragraph_column, accepted_item)
   local ws = #line:match "^ *"
-  while #item_cols > 0 and ws < item_cols[#item_cols] do
-    table.remove(item_cols)
+  local base, depth = list_ancestor_column(item_cols, ws)
+  for i = #item_cols, depth + 1, -1 do
+    item_cols[i] = nil
   end
-  local base = item_cols[#item_cols] or 0
   local col, content
   if accepted_item ~= false then
     col, content = list_content_column(line, column, paragraph_column == base)
@@ -1741,20 +1824,27 @@ local function strip_container_prefix(line, width, column)
   return string.rep(" ", math.max(0, col - finish)) .. line:sub(pos)
 end
 
--- Canonical quote markers are parser scaffolding; literal content stays intact.
--- A wider gap is permitted only for the exact scaffold of an already-accepted
--- interleaved list owner. Callers discard those columns on an owner exit.
-local function quote_content(line, column, limit, owner_columns)
+-- A quote inside a list consumes the item's indent before its own optional
+-- indentation. Keep the physical columns for layout and literal content.
+local function quote_content(line, column, limit, owner, display_columns)
   local columns = {}
   local prefix = ""
   while #columns < math.min(limit or inline.MAX_NESTING, inline.MAX_NESTING) do
     local structural = expand_leading_tabs(line, column)
     local ws = #structural:match "^ *"
-    local owner_gap = owner_columns
+    if structural:sub(ws + 1, ws + 1) ~= ">" then break end
+    -- A later quote can open inside an existing item. Peel the list first
+    -- so its content column remains mandatory on the delimiter and body.
+    if owner and #columns == owner.depth and #owner.items > 0 then
+      local item = list_ancestor_column(owner.items, ws)
+      if item > 0 and ws <= item + 3 then return line, columns, column, prefix, true end
+    end
+    local display_gap = display_columns
       and #columns > 0
-      and owner_columns[#columns + 1]
-      and owner_columns[#columns + 1] - owner_columns[#columns] - 2
-    if (ws > 3 and ws ~= owner_gap) or structural:sub(ws + 1, ws + 1) ~= ">" then break end
+      and display_columns[#columns + 1]
+      and display_columns[#columns + 1] - display_columns[#columns] - 2
+    local minimum = owner and owner.list_gaps and owner.list_gaps[#columns + 1] or 0
+    if ws < minimum or (ws > minimum + 3 and ws ~= display_gap) then break end
     local _
     _, line, column = split_quote_marker(structural:sub(ws + 1), column + ws)
     -- Canonical markers preserve quote identity; intervening indent stays physical.
@@ -1774,6 +1864,20 @@ local function quote_display_prefix(origin, list_column)
     prefix, previous = prefix .. "│ ", column
   end
   return prefix .. string.rep(" ", list_column or origin.list_column)
+end
+
+-- Block rows must carry every physical quote/list ancestor.
+-- The optional indentation around a quote marker can change on each row.
+local function quoted_container_row(line, outer, quote, inner)
+  if not line then return end
+  line = expand_leading_tabs(line)
+  local ws = #line:match "^ *"
+  if ws < outer or ws > outer + 3 then return end
+  local content, columns, column, scaffold = quote_content(line:sub(ws + 1), ws, quote.depth, quote)
+  if #columns ~= quote.depth then return end
+  content = expand_leading_tabs(content, column)
+  if #content:match "^ *" < inner and not content:match "^ *$" then return end
+  return content:sub(inner + 1), columns, ws, scaffold
 end
 
 -- Peel only accepted same-row containers. Ordinary item paragraphs and tasks
@@ -1819,6 +1923,7 @@ local function quote_paragraph_line(line, column, missing_marker, container)
   end
   if line:match "^%s*$" then return false end
   if line:match "^    " then return true end -- indented code cannot interrupt a paragraph
+  if line:match "^ *>" then return false end
   -- A new unmarked list belongs outside the quote, even when its starting
   -- number could not interrupt the paragraph with every marker present.
   if missing_marker and is_list_item(line) then return false end
@@ -1826,11 +1931,17 @@ local function quote_paragraph_line(line, column, missing_marker, container)
   if fence_mod.opening(line, column) or line:match "^ *[%-%*%+]%s*$" or (empty_number and #empty_number <= 9) then
     return false
   end
-  -- Reuse the table leaf recognizer for inline HTML, images and autolinks.
-  if line:match "^ *[<!]" then return markdown_table.is_body_row(line, true) end
+  -- A complete type-7 tag can open in the parent after a missing quote marker or list indent.
+  if line:match "^ *[<!]" then return markdown_table.is_body_row(line, not missing_marker) end
   -- An omitted quote marker makes a possible underline paragraph text, never a heading.
   if missing_marker and Markdown.parse_setext_underline(line) and not is_thematic_break(line) then return true end
   return not is_block_start(line, true)
+end
+
+-- Keep the accepted paragraph leaf for later block parsing. A quoted item's
+-- physical margin is still present in the display line and may include tabs.
+local function list_paragraph_content(content, base, column)
+  if base > 0 then return expand_leading_tabs(content, column + base) end
 end
 
 --- Move the content of a block container to column 0 and report the indent
@@ -1872,7 +1983,10 @@ local function strip_container_indent(lines)
   local quote
   local empty_item
   local paragraph_column, table_column
+  -- Once a delimiter mismatches its header, the whole open paragraph stays prose.
+  local table_rejected
   local paragraph_item
+  local paragraph_reference
   local in_root_code, in_math = false, false
   local code_blanks = {}
   local code_container = 0
@@ -1894,10 +2008,11 @@ local function strip_container_indent(lines)
     if base == 0 then item_cols = {} end
   end
 
-  local function expose_setext_item(item, last, quoted)
+  local function expose_block_item(item, last, quoted)
     local origin = origins[item.row]
     origin.list_prefixes = origin.list_prefixes or {}
     origin.list_prefixes[#origin.list_prefixes + 1] = item.prefix
+    -- References still need the original item content after its marker moves to a separate row.
     list_bases[item.row] = nil
     if quoted then
       result[item.row] = string.rep("> ", #origin.quote_columns) .. string.rep(" ", item.column) .. item.content
@@ -1909,11 +2024,100 @@ local function strip_container_indent(lines)
       quoted.ancestor_prefix = item.scaffold .. string.rep(" ", item.column)
     else
       result[item.row], origin.column = item.content, item.column
-      indents[item.row] = string.rep(" ", item.column)
+      -- A lazy row can start the rendered heading after leading definitions disappear.
+      local indent = string.rep(" ", item.column)
+      for row = item.row, last do
+        indents[row] = indent
+      end
     end
   end
 
+  local function table_header(header, delimiter, in_paragraph, cell_text, lazy)
+    local cells, alignments, mismatched = markdown_table.parse_header(header, delimiter, in_paragraph, cell_text, lazy)
+    if cells then return { cells = cells, alignments = alignments } end
+    return nil, mismatched
+  end
+
+  local function paragraph_definitions(first_reference, last)
+    local sources = {}
+    for row = first_reference, last do
+      sources[#sources + 1] = row
+    end
+    local paragraph = vim.list_slice(result, first_reference, last)
+    local _, consumed = Markdown.parse_reference_links(paragraph, origins, sources, indents)
+    return consumed
+  end
+
+  -- A paragraph consisting entirely of definitions leaves no Setext title.
+  local function paragraph_underline(line, first_reference, last, origin)
+    local level = Markdown.parse_setext_underline(line)
+    if not level or not first_reference then return level end
+    if not paragraph_definitions(first_reference, last)[last - first_reference + 1] then return level end
+    -- Definitions leave the would-be underline as the first visible paragraph text.
+    origin.continuation_depth, origin.reference_boundary = #origin.quote_columns, nil
+  end
+
+  -- An open definition paragraph owns its first blank. Once it disappears,
+  -- a later blank must supply the item's indentation if it has no other child.
+  local function blank_list_item(items, empty, width, first_reference, row)
+    local column = items[#items]
+    if not column then return end
+    if empty and empty.column == column and empty.row == row - 1 then
+      if width < column then
+        items[#items] = nil
+        return
+      end
+      empty.row = row
+      return empty
+    end
+    if not first_reference then return end
+    local follows_empty = empty and empty.column == column and empty.row == first_reference - 1
+    if not origins[first_reference].list_content and not follows_empty then return end
+    local consumed = paragraph_definitions(first_reference, row - 1)
+    if vim.tbl_count(consumed) == row - first_reference then return { column = column, row = row } end
+  end
+
+  local function quoted_header(row, header, header_column, owner, inner, in_paragraph, lazy)
+    if in_paragraph and owner.table_rejected then return end
+    owner.table_rejected = nil
+    local delimiter = lines[row + 1]
+    if owner.fence or owner.html or owner.comment or not delimiter or not delimiter:find("-", 1, true) then return end
+    local leaf = quoted_container_row(delimiter, owner.base, owner, inner)
+    -- A tab left after the container prefix still advances from its physical source column.
+    header = expand_leading_tabs(header, header_column)
+    local parsed
+    parsed, owner.table_rejected = table_header(header, leaf, in_paragraph, nil, lazy)
+    return parsed
+  end
+
+  local function collect_quoted_table(row, header, parsed_header, outer, owner, inner)
+    local origin = origins[row]
+    local rows = { header }
+    origin.pipe_table, origin.pipe_table_header = rows, parsed_header
+    if inner > 0 then origin.table_list_column = inner end
+    list_bases[row], origin.list_content = nil, nil
+    local markers = string.rep("> ", owner.depth) .. string.rep(" ", inner)
+    local index = row + 1
+    while index <= #lines do
+      local leaf, columns, column, scaffold = quoted_container_row(lines[index], outer, owner, inner)
+      if not leaf or (#rows > 1 and not markdown_table.is_body_row(leaf)) then break end
+      rows[#rows + 1] = leaf
+      indents[index] = indents[row]
+      origins[index] = {
+        column = column,
+        quote_columns = columns,
+        list_gaps = owner.list_gaps,
+        ancestor_prefix = scaffold .. string.rep(" ", inner),
+        list_column = origin.list_column,
+      }
+      result[index] = markers .. leaf
+      index = index + 1
+    end
+    owner.paragraph, owner.paragraph_item = false, nil
+  end
+
   for i, line in ipairs(lines) do
+    if origins[i] then goto next_source end -- An accepted table already owns this physical row.
     local origin = { column = 0, quote_columns = {} }
     origins[i] = origin
     if html then
@@ -1954,12 +2158,10 @@ local function strip_container_indent(lines)
     end
     -- Settle root literal ownership before comments, quotes or list markers
     -- can claim the line. Keep tabs beyond the four structural columns intact.
+    local root_ws, root_base
     if not open_fence and not comment_state then
-      local ws = fence_mod.indent_columns(line:match "^[ \t]*")
-      local base = 0
-      for _, col in ipairs(item_cols) do
-        if col <= ws then base = col end
-      end
+      root_ws = fence_mod.indent_columns(line:match "^[ \t]*")
+      root_base = list_ancestor_column(item_cols, root_ws)
       if in_root_code and line:match "^[ \t]*$" then
         code_blanks[#code_blanks + 1] = i
         result[i] = line
@@ -1968,11 +2170,10 @@ local function strip_container_indent(lines)
         not in_math
         and not paragraph_column
         and not (quote and quote.paragraph)
-        and not (quote and #quote.items > 0)
-        and ws - base >= 4
+        and root_ws - root_base >= 4
         and not line:match "^[ \t]*$"
       then
-        own_indented_code(i, line, base)
+        own_indented_code(i, line, root_base)
         goto next_source
       end
     end
@@ -1981,33 +2182,49 @@ local function strip_container_indent(lines)
     -- its enclosing list. A real quote at another list column ends that owner.
     if quote and quote.paragraph and not open_fence and not comment_state then
       local structural = expand_leading_tabs(line)
-      local ws = #structural:match "^ *"
-      local base = 0
-      for _, col in ipairs(item_cols) do
-        if col <= ws then base = col end
-      end
-      local content, columns, column = structural, {}, 0
-      local marked = structural:sub(ws + 1, ws + 1) == ">" and ws - base <= 3
+      local content, columns, column, matched_base = structural, {}, 0, 0
+      local marked = structural:sub(root_ws + 1, root_ws + 1) == ">" and root_ws - root_base <= 3
       if marked then
-        content, columns, column = quote_content(structural:sub(ws + 1), ws, nil, quote.columns)
-      elseif ws >= quote.base then
+        content, columns, column = quote_content(structural:sub(root_ws + 1), root_ws, quote.depth, quote)
+        if #columns < quote.depth then
+          local parent = quote.parent
+          while parent and parent.depth > #columns do
+            parent = parent.parent
+          end
+          if parent and parent.depth == #columns then
+            matched_base = list_ancestor_column(parent.items, fence_mod.indent_columns(content:match "^[ \t]*", column))
+          end
+        end
+      elseif root_ws >= quote.base then
         content, column = strip_container_prefix(line, quote.base), quote.base
+      else
+        matched_base = root_base
       end
       if
-        (not marked or base == quote.base)
+        (not marked or root_base == quote.base)
         and #columns < quote.depth
-        and quote_paragraph_line(content, column, true)
+        and quote_paragraph_line(content, column, true, matched_base)
       then
-        origin.column = marked and ws or column
+        origin.column = marked and root_ws or column
         origin.quote_columns = columns
+        origin.list_gaps = quote.list_gaps
         for depth = #columns + 1, quote.depth do
           columns[depth] = column -- the virtual marker consumes no source columns
         end
-        origin.continuation_depth = quote.depth
         origin.ancestor_prefix = quote.ancestor_prefix
         origin.list_column = quote.child_base
         result[i] = string.rep("> ", quote.depth) .. content
         if quote.base > 0 then indents[i] = string.rep(" ", quote.base) end
+        local inner = quote.items[#quote.items] or 0
+        local header = strip_container_prefix(content, matched_base, column)
+        local parsed_header = quoted_header(i, header, column + matched_base, quote, inner, true, true)
+        if parsed_header then
+          collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
+        else
+          origin.continuation_depth = quote.depth
+          origin.indented_lazy = header:match "^[ \t]" ~= nil
+          origin.paragraph_content = list_paragraph_content(header, matched_base, column)
+        end
         goto next_source
       end
     end
@@ -2056,9 +2273,11 @@ local function strip_container_indent(lines)
         local base, col, item_content = 0, nil, nil
         local lazy_item = paragraph_column
           and #item_cols > 0
-          and #line:match "^ *" < paragraph_column
-          and not is_list_item(line)
-          and quote_paragraph_line(line, 0, true)
+          and root_ws < paragraph_column
+          and quote_paragraph_line(line, 0, true, root_base)
+        if lazy_item then
+          origin.continuation_depth, origin.indented_lazy = 0, root_ws > root_base
+        end
         if not lazy_item then
           local _
           base, col, _, item_content = list_container_column(line, item_cols, nil, paragraph_column)
@@ -2067,8 +2286,10 @@ local function strip_container_indent(lines)
         line, base, col, item_content = peel_list_children(line, 0, base, col, item_content, item_cols, origin, "")
         local ws = #line:match "^ *"
         result[i] = line
-        if col then list_bases[i] = base end
-        empty_item = col and item_content == "" and col or nil
+        if col then
+          list_bases[i], origin.list_content = base, item_content
+        end
+        if col and item_content == "" then empty_item = { column = col, row = i } end
         local opens_item = col ~= nil
         if origin.list_prefixes and not col and ws - base >= 4 then
           own_indented_code(i, line, base)
@@ -2094,6 +2315,9 @@ local function strip_container_indent(lines)
         if opens_item then
           leaf, leaf_column = item_content, col
         end
+        if not lazy_item and Markdown.is_atx_or_thematic_break(leaf, leaf_column) then
+          origin.reference_boundary = true
+        end
         local html_kind = not is_fence
           and html_block.start(leaf, paragraph_column == leaf_column and not opens_item, leaf_column)
         if html_kind then
@@ -2102,23 +2326,61 @@ local function strip_container_indent(lines)
           if not html_block.ends(html_kind, leaf) then html = { kind = html_kind, src = i, container = leaf_column } end
           goto next_source
         end
-        if next_line then
-          next_line = #next_line:match "^ *" >= leaf_column and next_line:sub(leaf_column + 1) or nil
-        end
+        local table_base = lazy_item and paragraph_column or leaf_column
+        local table_body = not opens_item and table_column == leaf_column and markdown_table.is_body_row(leaf)
+        local underline = not opens_item
+          and paragraph_column == leaf_column
+          and paragraph_underline(leaf, paragraph_reference, i - 1, origin)
+        -- A task on the first physical list marker owns its checkbox. Other
+        -- container prefixes on the same line leave that spelling in the cell.
+        local task = opens_item and not origin.list_prefixes and Markdown.task_marker(leaf) or nil
+        local cell_text = task and leaf:sub(#task + 1)
+        local in_paragraph = not opens_item and paragraph_column == table_base
+        if not in_paragraph then table_rejected = nil end
         if
-          (table_column == leaf_column and markdown_table.is_body_row(leaf))
-          or markdown_table.parse_header(leaf, next_line)
+          not table_rejected
+          and not underline
+          and not table_body
+          and next_line
+          and #next_line:match "^ *" >= table_base
         then
-          table_column, paragraph_column, paragraph_item = leaf_column, nil, nil
-        else
+          origin.pipe_table_header, table_rejected = table_header(
+            lazy_item and strip_container_prefix(line, root_base) or leaf,
+            next_line:sub(table_base + 1),
+            in_paragraph,
+            cell_text,
+            lazy_item
+          )
+        end
+        if origin.pipe_table_header then
+          if lazy_item then
+            indents[i], origin.column = string.rep(" ", table_base), table_base
+          elseif opens_item then
+            local prefix = list_prefix_entry(line, base, origin, "")
+            prefix.text = prefix.text .. (task or "")
+            expose_block_item({
+              row = i,
+              column = col,
+              -- The parsed cells own the text after the checkbox. Keep the
+              -- source leaf intact so later block passes cannot reopen it.
+              content = leaf,
+              prefix = prefix,
+            }, i)
+          end
+          table_column, paragraph_column, paragraph_item = table_base, nil, nil
+        elseif not table_body then
           table_column = nil
           if is_fence or result[i]:match "^>" then
             paragraph_column, paragraph_item = nil, nil
-          elseif paragraph_column == leaf_column and Markdown.parse_setext_underline(leaf) then
-            if paragraph_item then expose_setext_item(paragraph_item, i) end
+          elseif underline then
+            origin.setext_level = underline
+            if paragraph_item then expose_block_item(paragraph_item, i) end
             paragraph_column, paragraph_item = nil, nil
-          elseif opens_item or not paragraph_column or is_block_start(leaf, true) then
+          elseif
+            not origin.continuation_depth and (opens_item or not paragraph_column or is_block_start(leaf, true))
+          then
             paragraph_column = not is_block_start(leaf, false) and leaf_column or nil
+            paragraph_reference = leaf:match "^[ \t]*%[" and i or nil
             paragraph_item = opens_item
                 and paragraph_column
                 and item_content ~= ""
@@ -2132,9 +2394,8 @@ local function strip_container_indent(lines)
           end
         end
       else
+        empty_item = blank_list_item(item_cols, empty_item, root_ws, paragraph_column and paragraph_reference, i)
         paragraph_column, table_column, paragraph_item = nil, nil, nil
-        if empty_item and item_cols[#item_cols] == empty_item then table.remove(item_cols) end
-        empty_item = nil
       end
     end
 
@@ -2143,25 +2404,19 @@ local function strip_container_indent(lines)
       goto next_source
     end
     local base = #(indents[i] or "")
-    local limit = quote and quote.base == base and (quote.fence or quote.comment or quote.html) and quote.depth or nil
-    local content, quote_columns, column, ancestor_prefix =
-      quote_content(result[i], origin.column, limit, quote and quote.columns)
-    -- A blank quote row may omit list indentation while keeping its quote ancestors.
-    if
-      quote
-      and (quote.fence or quote.html)
-      and quote.ancestor_prefix
-      and not (content:match "^[ \t]*$" and vim.startswith(quote.ancestor_prefix, ancestor_prefix))
-      and not vim.startswith(
-        ancestor_prefix .. string.rep(" ", fence_mod.indent_columns(content:match "^[ \t]*", column)),
-        quote.ancestor_prefix
-      )
-    then
-      -- A quote outside the item can have more markers than the old code owner.
-      quote, limit = nil, nil
-      origin.code = false
-      content, quote_columns, column, ancestor_prefix = quote_content(result[i], origin.column)
+    if quote and quote.base ~= base then quote = nil end
+    -- Match the required list columns at each quote, allowing the marker's
+    -- optional indentation to vary. A new list marker starts a different
+    -- item even when its quote is at the preceding item's content column.
+    while quote and (origin.list_prefixes or quote.parent or quote.fence or quote.html or quote.comment) do
+      local inner = quote.fence and quote.fence.container or quote.html and quote.html.container or 0
+      if quoted_container_row(lines[i], base, quote, inner) then break end
+      if quote.fence then origin.code = false end
+      quote = quote.parent
     end
+    local limit = quote and (quote.fence or quote.comment or quote.html) and quote.depth or nil
+    local content, quote_columns, column, ancestor_prefix, item_quote =
+      quote_content(result[i], origin.column, limit, quote)
     if not limit and fence_mod.indent_columns(content:match "^[ \t]*", column) <= 3 then
       content = expand_leading_tabs(content, column)
     end
@@ -2182,9 +2437,17 @@ local function strip_container_indent(lines)
       .. string.rep(" ", fence_mod.indent_columns(content:match "^[ \t]*", column))
     local depth = #quote_columns
     result[i] = string.rep("> ", depth) .. content
-    if not quote or quote.base ~= base or quote.depth ~= depth then
+    if not quote or quote.depth ~= depth then
+      local enclosing = quote
       quote = { base = base, depth = depth, items = {}, paragraph = false }
+      if enclosing and enclosing.depth < depth and enclosing.list_gaps then
+        -- A directly nested quote leaves the previous items at this depth.
+        enclosing.items, enclosing.paragraph, enclosing.paragraph_item = {}, false, nil
+        quote.parent, quote.list_gaps = enclosing, enclosing.list_gaps
+        quote.columns, quote.child_base = vim.deepcopy(quote_columns), 0
+      end
     end
+    origin.list_gaps = quote.list_gaps
     if quote.html then
       local leaf = strip_container_prefix(content, quote.html.container, column)
       if quote.html.kind >= 6 and leaf:match "^[ \t]*$" then
@@ -2197,56 +2460,34 @@ local function strip_container_indent(lines)
         goto next_source
       end
     end
-    if quote.columns and not quote.fence then
-      for level = 2, depth do
-        if quote_columns[level] - quote_columns[level - 1] < quote.columns[level] - quote.columns[level - 1] then
-          quote.paragraph, quote.child_base, quote.columns = false, nil, nil
-          break
-        end
-      end
-    end
-    local next_content, next_columns
-    local next_line = lines[i + 1]
-    if next_line then
-      next_line = expand_leading_tabs(next_line)
-      local ws = #next_line:match "^ *"
-      if ws >= base and ws - base <= 3 then
-        next_content, next_columns = quote_content(next_line:sub(ws + 1), ws, nil, quote.columns)
-      end
-    end
-    if
-      not quote.fence
-      and (
-        (quote.table and markdown_table.is_body_row(content))
-        or (next_columns and #next_columns == depth and markdown_table.parse_header(content, next_content))
+    if content:match "^%s*$" then
+      quote.empty_item = blank_list_item(
+        quote.items,
+        quote.empty_item,
+        fence_mod.indent_columns(content, column),
+        quote.paragraph and quote.paragraph_reference,
+        i
       )
-    then
-      quote.table, quote.paragraph, quote.paragraph_item = true, false, nil
+    end
+    local item_column = quote.items[#quote.items] or 0
+    local matched_base = list_ancestor_column(quote.items, fence_mod.indent_columns(content:match "^[ \t]*", column))
+    local missing_item = matched_base < item_column
+    if quote.paragraph and not item_quote and quote_paragraph_line(content, column, missing_item, matched_base) then
+      local header = strip_container_prefix(content, matched_base, column)
+      local parsed_header = quoted_header(i, header, column + matched_base, quote, item_column, true, missing_item)
+      if parsed_header then
+        collect_quoted_table(i, header, parsed_header, base, quote, item_column)
+      else
+        origin.continuation_depth = depth
+        if missing_item then origin.indented_lazy = header:match "^[ \t]" ~= nil end
+        origin.paragraph_content = list_paragraph_content(header, matched_base, column)
+        origin.ancestor_prefix = quote.ancestor_prefix
+        origin.list_column = quote.child_base
+      end
       goto next_source
     end
-    quote.table = nil
-    local was_paragraph = quote.paragraph
-    if content:match "^%s*$" and quote.empty_item and quote.items[#quote.items] == quote.empty_item then
-      table.remove(quote.items)
-    end
-    local sibling = is_list_item(content)
-      and #quote.items > 0
-      and #expand_leading_tabs(content, column):match "^ *" < quote.items[#quote.items]
-    if quote.paragraph and not sibling and quote_paragraph_line(content, column, nil, quote.items[#quote.items]) then
-      origin.continuation_depth = depth
-      origin.ancestor_prefix = quote.ancestor_prefix
-      origin.list_column = quote.child_base
-      goto next_source
-    end
-    local quote_suffix
-    local literal_child = quote.child_base ~= nil
-      and not quote.paragraph
-      and fence_mod.indent_columns(content:match "^[ \t]*", column) - quote.child_base >= 4
-    if not quote.fence and not literal_child then
-      quote.comment, quote_suffix = block_comment_step(quote.comment, content)
-    end
-    if quote_suffix ~= nil then
-      quote.paragraph, quote.paragraph_item = false, nil
+    if quote.comment then
+      quote.comment = block_comment_step(quote.comment, content)
       goto next_source
     end
     local local_base, col, item_content = quote.items[#quote.items] or 0, nil, nil
@@ -2269,24 +2510,27 @@ local function strip_container_indent(lines)
         origin,
         string.rep(" ", base) .. ancestor_prefix
       )
-      if #(origin.list_prefixes or {}) > prefixes_before then quote.child_base = local_base end
+      if item_quote or #(origin.list_prefixes or {}) > prefixes_before then quote.child_base = local_base end
       if quote.child_base and local_base < quote.child_base then quote.child_base = quote.columns and 0 or nil end
-      if col then list_bases[i] = local_base end
     end
     origin.list_column = quote.child_base and local_base or nil
     -- Each accepted prefix consumes source bytes. Reuse the same marker
     -- decision after a quote exposes another item, retaining physical columns.
-    while origin.list_column ~= nil do
+    while not quote.fence and origin.list_column ~= nil do
       local inner = strip_container_prefix(content, local_base, column)
       local leaf, columns, leaf_column, scaffold =
         quote_content(inner, column + local_base, inline.MAX_NESTING - #origin.quote_columns)
       if #columns == 0 then break end
+      local list_gaps = vim.deepcopy(quote.list_gaps or {})
+      list_gaps[#origin.quote_columns + 1] = local_base
+      origin.list_gaps = list_gaps
       ancestor_prefix = ancestor_prefix .. string.rep(" ", local_base) .. scaffold
       for _, next_column in ipairs(columns) do
         origin.quote_columns[#origin.quote_columns + 1] = next_column
       end
       content, column, depth = leaf, leaf_column, #origin.quote_columns
       origin.ancestor_prefix = ancestor_prefix
+      quote.paragraph, quote.paragraph_item = false, nil
       quote = {
         base = base,
         depth = depth,
@@ -2294,6 +2538,8 @@ local function strip_container_indent(lines)
         paragraph = false,
         child_base = 0,
         columns = vim.deepcopy(origin.quote_columns),
+        list_gaps = list_gaps,
+        parent = quote,
       }
       local _
       local_base, col, _, item_content =
@@ -2309,23 +2555,59 @@ local function strip_container_indent(lines)
         string.rep(" ", base) .. ancestor_prefix
       )
       origin.list_column, quote.child_base = local_base, local_base
-      list_bases[i] = col and local_base or nil
+    end
+    if col then
+      list_bases[i], origin.list_content = local_base, item_content
     end
     if origin.list_prefixes and not col then origin.ancestor_prefix = ancestor_prefix .. string.rep(" ", local_base) end
     result[i] = string.rep("> ", depth) .. content
     local leaf = content
     if col then leaf = item_content end
-    quote.empty_item = col and leaf:match "^[ \t]*$" and col or nil
+    if col and leaf == "" then quote.empty_item = { column = col, row = i } end
     local paragraph_leaf = col and leaf or strip_container_prefix(leaf, local_base, column)
-    local html_kind = not quote.fence
-      and html_block.start(paragraph_leaf, quote.paragraph and not col, column + (col or local_base))
+    local was_paragraph = quote.paragraph
+    local in_paragraph = was_paragraph and not missing_item and not col
+    local table_base = col or local_base
+    local leaf_indent = fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + table_base)
+    if Markdown.is_atx_or_thematic_break(paragraph_leaf, column + table_base) then origin.reference_boundary = true end
+    local html_kind = not quote.fence and html_block.start(paragraph_leaf, in_paragraph, column + table_base)
     if html_kind then
       origin.html = i
       quote.paragraph = false
-      quote.ancestor_prefix = ancestor_prefix .. string.rep(" ", col or local_base)
+      quote.ancestor_prefix = ancestor_prefix .. string.rep(" ", table_base)
       if not html_block.ends(html_kind, paragraph_leaf) then
-        quote.html = { kind = html_kind, src = i, container = col or local_base }
+        quote.html = { kind = html_kind, src = i, container = table_base }
       end
+      goto next_source
+    end
+    if not quote.fence and (quote.paragraph or leaf_indent < 4) then
+      local suffix
+      quote.comment, suffix = block_comment_step(nil, paragraph_leaf)
+      if suffix ~= nil then
+        quote.paragraph, quote.paragraph_item = false, nil
+        goto next_source
+      end
+    end
+    -- A multiline reference title can own this marker. Resolve it with tables after definitions are known.
+    if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
+      origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
+    end
+    local underline = in_paragraph
+      and paragraph_underline(
+        expand_leading_tabs(paragraph_leaf, column + table_base),
+        quote.paragraph_reference,
+        i - 1,
+        origin
+      )
+    local parsed_header = not underline
+      and quoted_header(i, paragraph_leaf, column + table_base, quote, table_base, in_paragraph)
+    if parsed_header then
+      if col then
+        quote.child_base, quote.ancestor_prefix = col, ancestor_prefix .. string.rep(" ", col)
+        origin.table_item = list_prefix_entry(content, local_base, origin, string.rep(" ", base) .. ancestor_prefix)
+        origin.table_item.ancestor_prefix = quote.ancestor_prefix
+      end
+      collect_quoted_table(i, paragraph_leaf, parsed_header, base, quote, table_base)
       goto next_source
     end
     local is_fence
@@ -2333,9 +2615,7 @@ local function strip_container_indent(lines)
     -- Later passes must not reopen fence-looking text inside literal code.
     origin.code_opener = is_fence and quote.fence ~= nil
     origin.code_closer = is_fence and quote.fence == nil
-    origin.code = quote.fence ~= nil
-      or is_fence
-      or (not col and fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + local_base) >= 4)
+    origin.code = quote.fence ~= nil or is_fence or (not col and leaf_indent >= 4)
     origin.indented_code = origin.code and not quote.fence and not is_fence
     if quote.child_base ~= nil and not quote.fence and not is_fence then
       if content:match "^[ \t]*$" and quote.indented then
@@ -2350,15 +2630,27 @@ local function strip_container_indent(lines)
         quote.indented, quote.code_blanks = false, nil
       end
     end
-    if was_paragraph and Markdown.parse_setext_underline(paragraph_leaf) and quote.paragraph_item then
-      expose_setext_item(quote.paragraph_item, i, quote)
+    if underline then
+      origin.setext_level = underline
+      if quote.paragraph_item then expose_block_item(quote.paragraph_item, i, quote) end
+    elseif not origin.code and not origin.continuation_depth and is_thematic_break(paragraph_leaf) then
+      origin.quote_rule_indent = local_base
     end
     quote.paragraph = not origin.code
-      and not (was_paragraph and Markdown.parse_setext_underline(paragraph_leaf))
-      and not is_block_start(
-        expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
-        not col and was_paragraph
+      and not underline
+      and (
+        origin.continuation_depth == depth
+        or not is_block_start(
+          expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
+          not col and was_paragraph
+        )
       )
+    if quote.paragraph and not col then
+      origin.paragraph_content = list_paragraph_content(paragraph_leaf, local_base, column)
+    end
+    if quote.paragraph and (col or not was_paragraph) then
+      quote.paragraph_reference = paragraph_leaf:match "^[ \t]*%[" and i or nil
+    end
     if col and quote.paragraph then
       quote.paragraph_item = {
         row = i,
@@ -2379,14 +2671,27 @@ local function strip_container_indent(lines)
   return result, indents, origins, list_bases
 end
 
+local function inside_callout(owner, origin, depth, container)
+  if depth < owner.depth or container ~= owner.container then return false end
+  if origin.list_prefixes and #origin.list_prefixes[1].quote_columns < owner.depth then return false end
+  -- Only lists between the opening quote markers are ancestors of this callout.
+  local opened, current = owner.list_gaps, origin.list_gaps
+  if opened ~= current then
+    for level = 2, owner.depth do
+      if (opened and opened[level]) ~= (current and current[level]) then return false end
+    end
+  end
+  return true
+end
+
 -- Return the first row after a validated table, preserving source/container
 -- boundaries before any pass can join cells or reinterpret their contents.
-local function table_end(lines, idx, src_indices, container_indents)
+-- Sibling items can share a content column after their markers are stripped.
+local function table_end(lines, idx, src_indices, container_indents, source_origins)
   local src = src_indices[idx]
   local container = container_indents and container_indents[src] or ""
   if
-    not markdown_table.parse_header(lines[idx], lines[idx + 1])
-    or src_indices[idx + 1] ~= src + 1
+    src_indices[idx + 1] ~= src + 1
     or (container_indents and container_indents[src_indices[idx + 1]] or "") ~= container
   then
     return nil
@@ -2396,6 +2701,7 @@ local function table_end(lines, idx, src_indices, container_indents)
     last <= #lines
     and src_indices[last] == src + last - idx
     and (container_indents and container_indents[src_indices[last]] or "") == container
+    and not source_origins[src_indices[last]].list_prefixes
     and markdown_table.is_body_row(lines[last])
   do
     last = last + 1
@@ -2492,10 +2798,19 @@ local function join_paragraph_continuations(
         and not comment_state
         and Markdown.is_math_fence(line)
       if math_boundary then in_math = not in_math end
-      if in_math or math_boundary then
+      if in_math or math_boundary or line_origin.suppressed_table_row then
         flush_para()
         table.insert(result, line)
         table.insert(result_indices, src)
+        goto next_line
+      end
+      if line_origin.pipe_table then
+        flush_para()
+        consumed = #line_origin.pipe_table
+        for row = idx, idx + consumed - 1 do
+          table.insert(result, lines[row])
+          table.insert(result_indices, src_indices[row])
+        end
         goto next_line
       end
       if line_origin.continuation_depth == quote_depth and not (reference_defs and reference_defs[src]) then
@@ -2599,31 +2914,24 @@ local function join_paragraph_continuations(
         goto next_line
       end
 
-      -- Decide table ownership before paragraph joining can merge the header
-      -- or an unpiped body row. Keep each row's original source boundary.
-      local last_table_row = not in_code and not is_fence and table_end(lines, idx, src_indices, container_indents)
-      if last_table_row then
-        flush_para()
-        for row = idx, last_table_row - 1 do
-          table.insert(result, lines[row])
-          table.insert(result_indices, src_indices[row])
-        end
-        consumed = last_table_row - idx
-        goto next_line
-      end
-
       -- A list item opens a paragraph of its own: the lines that follow it
       -- (indented to its content, or lazily unindented) belong to that same
       -- paragraph, so they must be joined onto the marker line.
       local starts_list_item = not in_code and list_bases[src] ~= nil and is_list_item(line)
       local empty_list_item = starts_list_item and select(4, Markdown.list_marker_type(line)):match "^[ \t]*$"
-      local in_paragraph = #para > 0 or (is_list_item(line) and list_bases[src] == nil and not line:match "^    ")
-      local block_line = quote_prefix and strip_container_prefix(line, base, column) or line
+      local block_line = quote_prefix and (line_origin.paragraph_content or strip_container_prefix(line, base, column))
+        or line
+      -- A consumed definition leaves its paragraph open for indented text on the next physical row.
+      local in_paragraph = #para > 0
+        or (reference_defs and reference_defs[src - 1] and block_line:match "^    ")
+        or (is_list_item(line) and list_bases[src] == nil and not line:match "^    ")
 
       if
         in_code
         or is_fence
         or empty_list_item
+        or line_origin.setext_level
+        or line_origin.reference_boundary
         or (is_block_start(block_line, in_paragraph) and not starts_list_item)
       then
         -- Flush accumulated paragraph
@@ -2656,20 +2964,25 @@ local function join_paragraph_continuations(
 end
 
 --- Preserve physical boundaries while masking comments and validated tables.
-local function preprocess_multiline_html(lines, src_indices, container_indents, source_origins)
+local function preprocess_multiline_html(lines, src_indices, container_indents, source_origins, original_lines)
   local comments, table_rows = {}, {}
   local open_fence, comment_state, comment_owner
-  local in_math = false
+  local in_math, math_quote = false, nil
   local masked = {}
   for index, line in ipairs(lines) do
     local origin = source_origins[src_indices[index]]
     masked[index] = (origin.code or origin.html) and "" or line
   end
-  local _, _, definition_ends = Markdown.parse_reference_links(masked, source_origins, src_indices)
+  local _, _, definition_ends = Markdown.parse_reference_links(masked, source_origins, src_indices, container_indents)
   local reference_end = 0
   for idx, line in ipairs(lines) do
     local src = src_indices[idx]
     local origin = source_origins[src]
+    local quoted_table, header = origin.pipe_table, origin.pipe_table_header
+    origin.pipe_table, origin.pipe_table_header = nil, nil
+    if math_quote and not quoted_container_row(original_lines[src], math_quote.base, math_quote, math_quote.inner) then
+      math_quote = nil
+    end
     if comment_state == "html" and comment_owner ~= origin.html then comment_state = nil end
     if origin.code then goto next_row end
     if idx <= reference_end then goto next_row end
@@ -2677,10 +2990,32 @@ local function preprocess_multiline_html(lines, src_indices, container_indents, 
     if math_boundary then in_math = not in_math end
     if in_math or math_boundary or table_rows[src] then goto next_row end
     if not origin.html and not open_fence and not comment_state then
-      local last = table_end(lines, idx, src_indices, container_indents)
-      if last then
+      local marker = origin.quoted_math_marker
+      if marker then
+        if not math_quote then
+          math_quote = marker
+        elseif marker.depth == math_quote.depth and marker.inner == math_quote.inner then
+          math_quote = nil
+        end
+      end
+      local last = quoted_table and idx + #quoted_table
+        or (header and table_end(lines, idx, src_indices, container_indents, source_origins))
+      if quoted_table and math_quote then
         for row = idx, last - 1 do
-          table_rows[src_indices[row]] = true
+          source_origins[src_indices[row]].suppressed_table_row = true
+        end
+      elseif last then
+        if origin.table_item then
+          origin.list_prefixes = origin.list_prefixes or {}
+          origin.list_prefixes[#origin.list_prefixes + 1] = origin.table_item
+          origin.ancestor_prefix = origin.table_item.ancestor_prefix
+        end
+        origin.pipe_table = quoted_table or vim.list_slice(lines, idx, last - 1)
+        origin.pipe_table_header = header
+        for row = idx, last - 1 do
+          local source = src_indices[row]
+          table_rows[source] = true
+          if origin.table_list_column then source_origins[source].list_column = origin.table_list_column end
         end
         goto next_row
       end
@@ -2923,6 +3258,10 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
   end
 end
 
+--- Render Markdown source lines and record their positions in the preview.
+---@param self MdRender.ContentBuilder
+---@param lines string[]
+---@param opts? MdRender.RenderDocumentOpts
 function ContentBuilder:render_document(lines, opts)
   opts = opts or {}
   self._details_prefix_width, self._details_indent = nil, nil
@@ -2946,13 +3285,14 @@ function ContentBuilder:render_document(lines, opts)
   lines, container_indents, source_origins, list_bases = strip_container_indent(lines)
   mark_html_token_rows(lines, source_origins, list_bases)
   lines, src_indices, comments, table_rows =
-    preprocess_multiline_html(lines, src_indices, container_indents, source_origins)
+    preprocess_multiline_html(lines, src_indices, container_indents, source_origins, original_lines)
   local code_lines =
     fenced_code_lines(lines, src_indices, container_indents, source_origins, comments, nil, nil, list_bases)
   local ref_links, consumed_refs = markdown.parse_reference_links(
     definition_lines(lines, src_indices, comments, code_lines, table_rows, source_origins),
     source_origins,
-    src_indices
+    src_indices,
+    container_indents
   )
   local reference_defs = {}
   for index in pairs(consumed_refs) do
@@ -3141,15 +3481,10 @@ function ContentBuilder:render_document(lines, opts)
   local prev_rendered_blank = false
   local prev_list_marker_type = nil
   local lines_shown = 0
-  local table_buf = {}
-  local table_buf_start_idx = nil
-  -- Display indent of the container the table sits in, taken from its first
-  -- line: the rows are accumulated and rendered together, so the indent of
-  -- whichever line happens to flush the buffer is not the table's own.
-  local table_buf_indent = ""
+  local after_root_table = false
   local truncated = false
   local current_alert_type = nil
-  local alert_container, alert_depth
+  local alert_owner
   local callout_ranges = {}
   local skip_callout_body = false
   local in_callout_code_block = false
@@ -3225,37 +3560,6 @@ function ContentBuilder:render_document(lines, opts)
     callout_code_source_lines, callout_code_block_id = nil, nil
   end
 
-  --- Flush accumulated table lines
-  local function flush_table()
-    if #table_buf > 0 then
-      local lines_before_tbl = #self.lines
-      -- The trigger line (e.g. the blank after the table) has already
-      -- advanced _current_source_line. Stamp the table's first source
-      -- line so add_table's emissions land in source_line_map under the
-      -- table itself, then restore for the caller.
-      local saved_src_line = self._current_source_line
-      if table_buf_start_idx then self._current_source_line = table_buf_start_idx + source_line_offset end
-      self:add_table(
-        table_buf,
-        base_indent .. table_buf_indent,
-        base_table_max_width,
-        repo_base_url,
-        autolinks,
-        buf_dir,
-        true,
-        ref_links,
-        nil,
-        footnote_map
-      )
-      self._current_source_line = saved_src_line
-      local lines_added = #self.lines - lines_before_tbl
-      lines_shown = lines_shown + lines_added
-      table_buf = {}
-      table_buf_start_idx = nil
-      table_buf_indent = ""
-    end
-  end
-
   --- Render a <details> summary header with fold indicator
   local function render_details_summary(summary_text, raw_html)
     local is_collapsed
@@ -3327,6 +3631,7 @@ function ContentBuilder:render_document(lines, opts)
     local prefix = "│ "
     local prefix_len = #prefix
     local indent_len = #base_indent
+    local styled = {}
 
     for i = from_line + 1, to_line do
       local line_text = self.lines[i]
@@ -3337,6 +3642,7 @@ function ContentBuilder:render_document(lines, opts)
 
     for _, hl_info in ipairs(self.highlights) do
       if hl_info.line >= from_line and hl_info.line < to_line then
+        styled[hl_info.line] = true
         for _, group in ipairs(hl_info.groups) do
           group.col = group.col + prefix_len
           if group.end_col >= 0 then group.end_col = group.end_col + prefix_len end
@@ -3351,14 +3657,7 @@ function ContentBuilder:render_document(lines, opts)
     end
 
     for line_idx = from_line, to_line - 1 do
-      local has_hl = false
-      for _, hl_info in ipairs(self.highlights) do
-        if hl_info.line == line_idx then
-          has_hl = true
-          break
-        end
-      end
-      if not has_hl then
+      if not styled[line_idx] then
         table.insert(self.highlights, {
           line = line_idx,
           groups = {
@@ -3400,8 +3699,7 @@ function ContentBuilder:render_document(lines, opts)
   end
 
   local function add_horizontal_rule(indent, details_body)
-    local width = base_max_width - vim.fn.strdisplaywidth(indent)
-    if details_body then width = width - vim.fn.strdisplaywidth "│ " end
+    local width = base_max_width - self:_display_column(indent)
     local rule = indent .. string.rep("─", math.max(0, math.floor(width / vim.fn.strdisplaywidth "─")))
     self:add_line(rule, { { col = 0, end_col = #rule, hl = "FloatBorder" } })
     if details_body then apply_details_body_prefix(#self.lines - 1, #self.lines) end
@@ -3443,18 +3741,19 @@ function ContentBuilder:render_document(lines, opts)
   end
 
   -- Only an accepted paragraph can own an underline in the same physical container.
-  local function setext_level(idx, content, depth)
+  local function setext_level(idx, depth)
     local src, next_src = src_indices[idx], src_indices[idx + 1]
     local sources, origin, next_origin = paragraph_sources[src], source_origins[src], source_origins[next_src]
     if
       not sources
       or not next_origin
+      or next_origin.pipe_table
       or next_src ~= sources[#sources] + 1
       or origin.code
       or origin.html
       or next_origin.code
       or next_origin.html
-      or is_list_item(content)
+      or list_bases[src] ~= nil
       or (container_indents[src] or "") ~= (container_indents[next_src] or "")
       or #origin.quote_columns ~= #next_origin.quote_columns
       or origin.list_column ~= next_origin.list_column
@@ -3462,15 +3761,7 @@ function ContentBuilder:render_document(lines, opts)
     then
       return nil
     end
-    local underline = lines[idx + 1]
-    for _ = 1, depth do
-      if not underline:match "^>" then return nil end
-      underline = underline:gsub("^>[ \t]?", "", 1)
-    end
-    if origin.list_column then
-      underline = strip_container_prefix(underline, origin.list_column, next_origin.quote_columns[depth])
-    end
-    return markdown.parse_setext_underline(underline)
+    return next_origin.setext_level
   end
 
   local function render_html_row(src, display_indent, quote_prefix)
@@ -3741,6 +4032,10 @@ function ContentBuilder:render_document(lines, opts)
     -- is the original buffer line, which is what consumers (cursor sync,
     -- shadow cursor, link/anchor extraction) actually expect.
     self:set_source_line(src_indices[src_idx] + source_line_offset)
+    local origin = source_origins[src_indices[src_idx]]
+    -- The header emits the complete table while its fold and styling still
+    -- own it. Its physical delimiter and cells have no other block effects.
+    if table_rows[src_indices[src_idx]] and not origin.pipe_table then goto continue end
 
     -- Content of a blockquote or a list item was moved to column 0 by
     -- strip_container_indent(); its indent comes back as display indent for
@@ -3751,7 +4046,6 @@ function ContentBuilder:render_document(lines, opts)
     local container_indent = container_indents[src_indices[src_idx]] or ""
     local indent = base_indent .. container_indent
     local max_width = math.max(1, base_max_width - #container_indent)
-    local origin = source_origins[src_indices[src_idx]]
     if origin.html ~= details_raw_owner then
       -- A blank row ends a type-6 HTML block, but an enclosing details fold
       -- still owns its raw-text payload until the actual raw closing tag.
@@ -3811,7 +4105,7 @@ function ContentBuilder:render_document(lines, opts)
     end
     for index = #callout_ranges, 1, -1 do
       local range = callout_ranges[index]
-      if quote_depth < range.depth or container_indent ~= range.container then
+      if not inside_callout(range, origin, quote_depth, container_indent) then
         range.fold.end_source_line = src_indices[src_idx] - 1 + source_line_offset
         range.fold.end_line = #self.lines - 1
         table.remove(callout_ranges, index)
@@ -3821,23 +4115,32 @@ function ContentBuilder:render_document(lines, opts)
     -- next line is hidden. Qiita note markers are added later in this loop.
     if
       not in_qiita_note
-      and (not line:match "^>" or (alert_depth and (quote_depth < alert_depth or container_indent ~= alert_container)))
+      and (
+        not line:match "^>" or (alert_owner and not inside_callout(alert_owner, origin, quote_depth, container_indent))
+      )
     then
       in_callout_code_block = false
       callout_code_fence = nil
       callout_code_lang = nil
       skip_callout_body = false
       current_alert_type = nil
-      alert_depth = nil
+      alert_owner = nil
+    end
+    -- An implicit details summary precedes even a list marker sharing the
+    -- table header's source row. A collapsed summary conceals both of them.
+    if origin.pipe_table and in_details and not details_summary_rendered and not skip_callout_body then
+      self:set_source_line(details_src_idx + source_line_offset)
+      render_details_summary "Details"
+      self:set_source_line(src_indices[src_idx] + source_line_offset)
     end
     if origin.list_prefixes and not skip_callout_body and not skip_details_body then
-      flush_table()
+      after_root_table = false
       for _, prefix in ipairs(origin.list_prefixes) do
         if lines_shown >= max_lines then break end
         local text, prefix_indent = prefix.text, base_indent
         if #prefix.quote_columns > 0 then
           local ws = text:match "^ *"
-          text = quote_content(text:sub(#ws + 1), #ws, #prefix.quote_columns, prefix.quote_columns)
+          text = quote_content(text:sub(#ws + 1), #ws, #prefix.quote_columns, nil, prefix.quote_columns)
           text = string.rep("> ", #prefix.quote_columns) .. text
           prefix_indent = prefix_indent .. ws
         end
@@ -3846,6 +4149,10 @@ function ContentBuilder:render_document(lines, opts)
           list_marker = true,
           quote_prefix = quote_display_prefix(prefix, 0),
         })
+        if current_alert_type and #prefix.quote_columns > 0 then
+          self:apply_alert_styling(before, #self.lines, current_alert_type, false)
+        end
+        if in_details and details_summary_rendered then apply_details_body_prefix(before, #self.lines) end
         lines_shown = lines_shown + #self.lines - before
       end
       if lines_shown >= max_lines then
@@ -3857,26 +4164,18 @@ function ContentBuilder:render_document(lines, opts)
     -- A consumed definition may also mark the end of the previous code owner.
     if definition_rows[src_indices[src_idx]] then goto continue end
 
-    -- An established table owns its delimiter and ordinary body rows before
-    -- HTML, images or Setext detection can reinterpret inline cell content.
-    if #table_buf > 0 then
-      if
-        src_indices[src_idx] == table_buf_start_idx + #table_buf
-        and container_indent == table_buf_indent
-        and (#table_buf == 1 or markdown_table.is_body_row(line))
-      then
-        table.insert(table_buf, line)
-        goto continue
-      end
-      flush_table()
+    -- Ordinary tables separate adjacent blocks; quotes retain their explicit
+    -- blank rows, and no synthetic spacer is needed at the end of a document.
+    if after_root_table then
+      self:add_line(indent)
+      lines_shown = lines_shown + 1
+      prev_rendered_blank = true
+      after_root_table = false
       if lines_shown >= max_lines then
         self:add_line(indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
         truncated = true
         break
       end
-      self:add_line(indent)
-      lines_shown = lines_shown + 1
-      prev_rendered_blank = true
     end
 
     -- Skip setext heading underline
@@ -3886,6 +4185,62 @@ function ContentBuilder:render_document(lines, opts)
     end
 
     if skip_callout_body then goto continue end
+
+    if origin.pipe_table then
+      if skip_details_body then goto continue end
+      local root_spacing = quote_depth == 0 and not in_details
+      if root_spacing and lines_shown > 0 then
+        -- A thematic break has its own following margin, independent of the
+        -- table's leading margin. Keep existing root block spacing.
+        if prev_was_hr and lines_shown < max_lines then
+          self:add_line(indent)
+          lines_shown = lines_shown + 1
+        end
+        if not origin.list_prefixes and not prev_rendered_blank and lines_shown < max_lines then
+          self:add_line(indent)
+          lines_shown = lines_shown + 1
+        end
+      end
+      if lines_shown < max_lines then
+        local before = #self.lines
+        local prefix = quote_display_prefix(origin) or string.rep("│ ", quote_depth)
+        local parsed = markdown_table.parse(
+          origin.pipe_table,
+          repo_base_url,
+          autolinks,
+          ref_links,
+          nil,
+          footnote_map,
+          origin.pipe_table_header
+        )
+        -- The table renderer measures the full prefix itself. Only the details
+        -- bar is deferred; reserve its display width before placing cells.
+        add_parsed_table(
+          self,
+          parsed,
+          indent .. prefix,
+          math.max(1, base_table_max_width - (self._details_prefix_width or 0)),
+          buf_dir,
+          true,
+          {
+            quote_col = quote_depth > 0 and #indent or nil,
+            alert_hl = current_alert_type and alert_highlight(current_alert_type),
+            max_rows = max_lines - lines_shown,
+          }
+        )
+        if in_details then apply_details_body_prefix(before, #self.lines) end
+        lines_shown = lines_shown + #self.lines - before
+      end
+      after_root_table = root_spacing
+      prev_was_heading, prev_was_hr, prev_rendered_blank, prev_list_marker_type = false, false, false, nil
+      if lines_shown >= max_lines then
+        self:set_source_line(self.source_line_map[#self.lines] or self._current_source_line)
+        self:add_line(indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
+        truncated = true
+        break
+      end
+      goto continue
+    end
 
     if in_math_block and not Markdown.is_math_fence(line) then
       self:add_line(indent .. line, { { col = 0, end_col = -1, hl = "MdRenderMath" } })
@@ -3899,7 +4254,6 @@ function ContentBuilder:render_document(lines, opts)
     if comment and not literal_html and not in_code_block and not in_callout_code_block then
       local comment_suffix = comment.suffix
       if not skip_details_body and comment_suffix:match "%S" then
-        flush_table()
         if lines_shown >= max_lines then
           self:add_line(indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
           truncated = true
@@ -3997,10 +4351,7 @@ function ContentBuilder:render_document(lines, opts)
       display_html = not literal_html
     end
 
-    local setext_rank = not in_code_block
-        and not in_callout_code_block
-        and setext_level(src_idx, quote_depth > 0 and quoted_content or line, quote_depth)
-      or nil
+    local setext_rank = not in_code_block and not in_callout_code_block and setext_level(src_idx, quote_depth) or nil
     if setext_rank then skip_next_line = true end
 
     -- Convert HTML headings <h1>-<h6> to markdown format
@@ -4156,7 +4507,6 @@ function ContentBuilder:render_document(lines, opts)
         end
       end
       if close_first then
-        flush_table()
         local inner = details_tail:sub(1, close_first - 1)
         local tail_first = #line - #details_tail + 1
         local inner_literals = html_literal_slice(literal_ranges, tail_first, tail_first + #inner - 1)
@@ -4351,11 +4701,10 @@ function ContentBuilder:render_document(lines, opts)
           goto continue
         end
 
-        -- No <summary> found and this is content - render default header
-        if not is_blank then
-          render_details_summary "Details"
-          -- Fall through to render this line as body content
-        end
+        -- Whitespace before the summary belongs to the wrapper. Wait for
+        -- visible content so it follows the summary in both fold states.
+        if is_blank then goto continue end
+        render_details_summary "Details"
       end
     end
 
@@ -4431,7 +4780,6 @@ function ContentBuilder:render_document(lines, opts)
         end
         -- Parse <dt> and <dd> elements from the line
         -- A line may contain <dt>term</dt><dd>description patterns
-        flush_table()
         local rest, rest_literals = line, literal_ranges
         local function advance_rest(next_rest)
           rest_literals = html_literal_slice(rest_literals, #rest - #next_rest + 1)
@@ -4542,7 +4890,6 @@ function ContentBuilder:render_document(lines, opts)
       end
 
       if html_opening(line, "dl") then
-        flush_table()
         -- Ensure blank line before <dl> block
         if lines_shown > 0 and not prev_rendered_blank then
           self:add_line(indent)
@@ -4574,13 +4921,12 @@ function ContentBuilder:render_document(lines, opts)
           -- Convert HTML table to pipe-table lines and render
           local pipe_lines = html_table_to_pipe(html_table_lines)
           if #pipe_lines >= 2 then
-            flush_table()
             if lines_shown > 0 and not prev_rendered_blank then
               self:add_line(indent)
               lines_shown = lines_shown + 1
             end
             local tbl_lines_before = #self.lines
-            -- Same source-line stamping rationale as flush_table above.
+            -- Converted HTML rows all belong to the original table opener.
             local saved_src_line = self._current_source_line
             if html_table_src_idx then self._current_source_line = html_table_src_idx + source_line_offset end
             self:add_table(
@@ -4611,7 +4957,6 @@ function ContentBuilder:render_document(lines, opts)
       end
 
       if display_html and html_opening(line, "table") then
-        flush_table()
         in_html_table = true
         html_table_depth = origin.html_table_delta or table_depth_change(line)
         html_table_lines = { line }
@@ -4657,7 +5002,6 @@ function ContentBuilder:render_document(lines, opts)
     -- Handle <hr> as horizontal rule
     local hr_tag, hr_rest = html_opening(line, "hr")
     if display_html and hr_tag and hr_rest:match "^%s*$" then
-      flush_table()
       if lines_shown > 0 and not prev_was_hr then
         self:add_line(indent)
         lines_shown = lines_shown + 1
@@ -4705,8 +5049,7 @@ function ContentBuilder:render_document(lines, opts)
       end
       goto continue
     end
-    if not in_code_block and is_thematic_break(line) then
-      flush_table()
+    if not in_code_block and not origin.continuation_depth and is_thematic_break(line) then
       if lines_shown > 0 and not prev_was_hr then
         self:add_line(indent)
         lines_shown = lines_shown + 1
@@ -4727,24 +5070,6 @@ function ContentBuilder:render_document(lines, opts)
     end
     if prev_was_hr and not is_blank then prev_was_hr = false end
 
-    -- Start collecting only after a matching header and delimiter are known.
-    if
-      not in_code_block
-      and not in_callout_code_block
-      and not in_math_block
-      and markdown_table.parse_header(line, lines[src_idx + 1])
-      and src_indices[src_idx + 1] == src_indices[src_idx] + 1
-    then
-      table_buf_start_idx = src_indices[src_idx]
-      table_buf_indent = container_indent
-      if lines_shown > 0 and not prev_rendered_blank then
-        self:add_line(indent)
-        lines_shown = lines_shown + 1
-      end
-      table.insert(table_buf, line)
-      goto continue
-    end
-
     -- Collapse consecutive rendered blank lines (outside regular code blocks)
     if not in_code_block and not in_callout_code_block and is_blank and prev_rendered_blank then goto continue end
 
@@ -4759,7 +5084,7 @@ function ContentBuilder:render_document(lines, opts)
             skip = parse_atx_heading(lines[k]) ~= nil
             if not skip then skip = is_thematic_break(lines[k]) end
             if not skip then skip = lines[k]:match "^:::$" ~= nil end
-            if not skip then skip = setext_level(k, lines[k], #source_origins[src_indices[k]].quote_columns) ~= nil end
+            if not skip then skip = setext_level(k, #source_origins[src_indices[k]].quote_columns) ~= nil end
             break
           end
         end
@@ -4826,7 +5151,7 @@ function ContentBuilder:render_document(lines, opts)
           {
             col = #indent + #"│ ",
             end_col = #header_text,
-            hl = "MdRenderAlert" .. (qiita_note_type:sub(1, 1) .. qiita_note_type:sub(2):lower()),
+            hl = alert_highlight(qiita_note_type),
           },
         })
         self:apply_alert_styling(lines_before, #self.lines, qiita_note_type, true)
@@ -4948,11 +5273,11 @@ function ContentBuilder:render_document(lines, opts)
     else
       local handled = false
 
-      -- Handle code blocks inside blockquotes (both plain blockquotes and callouts)
+      -- Handle block children inside blockquotes and callouts.
       if line:match "^>" then
         local stripped = in_qiita_note and line:gsub("^>[ \t]?", "", 1) or quoted_content
         local code_column = in_qiita_note and origin.column or quote_column
-        local code_quote_prefix = in_qiita_note and "│ "
+        local quote_bars = in_qiita_note and "│ "
           or quote_display_prefix(origin, 0)
           or string.rep("│ ", quote_depth)
         if origin.code_closer and not in_callout_code_block then
@@ -4962,13 +5287,14 @@ function ContentBuilder:render_document(lines, opts)
           or (
             not in_callout_code_block
             and (not origin.code or origin.code_opener)
+            and origin.continuation_depth ~= quote_depth
             and fence_mod.opening(stripped, code_column, fence_containers[src_indices[src_idx]])
           )
         then
           if not in_callout_code_block then
             in_callout_code_block = true
             callout_code_fence = fence_mod.opening(stripped, code_column, fence_containers[src_indices[src_idx]])
-            callout_code_prefix = indent .. code_quote_prefix .. string.rep(" ", callout_code_fence.container)
+            callout_code_prefix = indent .. quote_bars .. string.rep(" ", callout_code_fence.container)
             local callout_info = callout_code_fence.lang
             callout_code_lang = callout_info
             -- Split lang:filename (Qiita-style)
@@ -5039,7 +5365,7 @@ function ContentBuilder:render_document(lines, opts)
           if current_alert_type then self:apply_alert_styling(lines_before, #self.lines, current_alert_type, false) end
           handled = true
         elseif origin.code and quote_depth > 0 then
-          local prefix = indent .. code_quote_prefix
+          local prefix = indent .. quote_bars
           if origin.list_column then
             prefix = prefix .. string.rep(" ", origin.list_column)
             stripped = strip_container_prefix(stripped, origin.list_column + 4, code_column)
@@ -5062,6 +5388,10 @@ function ContentBuilder:render_document(lines, opts)
             { col = math.min(#prefix, byte_pos), end_col = byte_pos, hl = "String" },
           })
           detect_urls_in_code_line(self, stripped, #prefix, byte_pos)
+          handled = true
+        elseif origin.quote_rule_indent then
+          add_horizontal_rule(indent .. quote_bars .. string.rep(" ", origin.quote_rule_indent))
+          if current_alert_type then self:apply_alert_styling(lines_before, #self.lines, current_alert_type, false) end
           handled = true
         end
       end
@@ -5394,7 +5724,7 @@ function ContentBuilder:render_document(lines, opts)
               end
             end
             current_alert_type = alert_type
-            alert_container, alert_depth = container_indent, quote_depth
+            alert_owner = { container = container_indent, depth = quote_depth, list_gaps = origin.list_gaps }
             is_heading = true -- suppress blank line after header (like heading)
 
             if fold_mod then
@@ -5414,7 +5744,8 @@ function ContentBuilder:render_document(lines, opts)
                 end_source_line = #source_origins + source_line_offset,
               }
               table.insert(self.callout_folds, fold)
-              callout_ranges[#callout_ranges + 1] = { fold = fold, depth = quote_depth, container = container_indent }
+              alert_owner.fold = fold
+              callout_ranges[#callout_ranges + 1] = alert_owner
               if is_collapsed then skip_callout_body = true end
             end
 
@@ -5464,12 +5795,8 @@ function ContentBuilder:render_document(lines, opts)
   if in_figure and not truncated then render_figure_caption(figure_indent, figure_width) end
   if in_code_block then finish_code_block(base_indent .. code_container_indent) end
 
-  -- Flush any remaining table lines at end of document
-  if not truncated then
-    flush_table()
-    if lines_shown >= max_lines then
-      self:add_line(base_indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
-    end
+  if not truncated and lines_shown >= max_lines then
+    self:add_line(base_indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
   end
 
   finish_details_fold(#source_origins)
@@ -5480,11 +5807,16 @@ function ContentBuilder:render_document(lines, opts)
   -- Render footnote section at end of document
   if not truncated and #footnote_defs > 0 then
     -- Separator
+    local footer_start = #self.lines + 1
     self:add_line(base_indent)
     add_horizontal_rule(base_indent)
 
+    self.footnote_rows = {}
     for _, def in ipairs(footnote_defs) do
-      self:set_source_line(def.source_line + source_line_offset)
+      local src = def.source_line + source_line_offset
+      if src < self._current_source_line then self.reordered_footnote_start = footer_start end
+      self.footnote_rows[src] = #self.lines + 1
+      self:set_source_line(src)
       local num = footnote_map[def.label]
       local prefix = base_indent .. to_superscript(num) .. " "
       local prefix_display_width = vim.api.nvim_strwidth(prefix)

@@ -458,13 +458,8 @@ test("a heading at the top of a wrapped source is at the top of the preview", fu
   clear_sync_locks()
   vim.cmd "doautocmd CursorMoved"
 
-  -- The heading's block starts with the blank row the renderer puts above it,
-  -- so this is a line or so before the heading text itself.
   local target = session:source_to_rendered(heading)
-  assert_true(
-    math.abs(target - render_line_of(session, "Target heading")) <= 1,
-    "fixture precondition: the heading maps onto its own block"
-  )
+  assert_eq(target, render_line_of(session, "Target heading"), "the source heading maps to its visible text")
   assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], target, "the preview cursor is on the heading")
   assert_true(
     rows_above(render_win, target) <= 1,
@@ -496,11 +491,7 @@ test("a cursor a third of the way down the source is there on the preview too", 
     math.abs(src_frac - dst_frac) <= 2 / height,
     ("the cursor is at the same height: source %.2f, preview %.2f"):format(src_frac, dst_frac)
   )
-  assert_eq(
-    render_cursor,
-    math.floor(session:source_to_rendered_f(cursor) + 0.5),
-    "the preview cursor is on the mapped line"
-  )
+  assert_eq(render_cursor, render_line_of(session, "section 61"), "the preview cursor lands on the heading text")
 
   cleanup(source, render_win)
 end)
@@ -547,6 +538,287 @@ test("the split opens with the cursor at the same height as in the source", func
     "the heading is on the top row of the new preview, got row " .. rows_above(render_win, target)
   )
 
+  cleanup(source, render_win)
+end)
+
+local function open_split(lines)
+  local source = vim.api.nvim_create_buf(false, false)
+  vim.bo[source].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(source, 0, -1, false, lines)
+  local source_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(source_win, source)
+  preview.split { max_width = 28, mods = { vertical = true } }
+  local render_win = find_render_win(source)
+  vim.api.nvim_set_current_win(render_win)
+  return source, source_win, render_win, preview._toggle_sessions[source]
+end
+
+test("a definition moved to the footer leaves source navigation on the requested row", function()
+  local source, source_win, render_win, session = open_split {
+    "# Inspection",
+    "",
+    "Measurement [^t].",
+    "",
+    "[^t]: Monday night shift.",
+    "",
+    "## Route Plan",
+    "",
+    "> Location | Duty",
+    "> --- | ---",
+    "> Taipei | Ready",
+    "",
+    "Closing text.",
+  }
+  for _, hit in ipairs { { 9, "Location" }, { 11, "Taipei" }, { 5, "Monday" }, { 13, "Closing" } } do
+    local row = assert(render_line_of(session, hit[2]))
+    assert_eq(session:source_to_rendered(hit[1]), row, "source row for " .. hit[2])
+    vim.api.nvim_win_set_cursor(source_win, { hit[1], 0 })
+    session._sync_from_source(source_win)
+    assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], row, "split selects " .. hit[2])
+  end
+  cleanup(source, render_win)
+end)
+
+test("wrapped footnotes still point to their definitions and earlier HTML stays interpolated", function()
+  local source, source_win, render_win, session = open_split {
+    "Read [^first] and [^second].",
+    "",
+    "[^first]: Monday spare parts must go aboard before the last evening TAIL.",
+    "",
+    "<table>",
+    "<tr><th>Desk</th></tr>",
+    "<tr><td>Quay</td></tr>",
+    "</table>",
+    "",
+    "[^second]: Tuesday.",
+    "",
+    "Closing.",
+  }
+  local tail = assert(render_line_of(session, "TAIL"))
+  local first = assert(render_line_of(session, "Monday"))
+  assert_true(tail > first, "the first definition has multiple rendered fragments")
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], 3, "the last fragment belongs to the first definition")
+  local html = assert(render_line_of(session, "Quay"))
+  vim.api.nvim_win_set_cursor(render_win, { html, 0 })
+  echo_from_render(session, render_win)
+  local interpolated = math.floor(session:rendered_to_source_f(html) + 0.5)
+  assert_true(interpolated > 5 and interpolated <= 8, "the HTML table retains its interior source positions")
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the HTML row follows interpolation")
+  cleanup(source, render_win)
+end)
+
+test("a Setext title shares a display row but each word retains its physical source", function()
+  local source, source_win, render_win, session =
+    open_split { "Intro.", "", "[route]: contacts.md", "    2. Ledger", "Shift board", "---", "", "Tail." }
+  local title = assert(render_line_of(session, "Ledger"))
+  for _, hit in ipairs { { 4, "Ledger" }, { 5, "Shift" } } do
+    assert_eq(session:source_to_rendered(hit[1]), title, "source selects the visible title for " .. hit[2])
+    vim.api.nvim_win_set_cursor(source_win, { hit[1], 0 })
+    session._sync_from_source(source_win)
+    assert_eq(
+      session:rendered_to_source(unpack(vim.api.nvim_win_get_cursor(render_win))),
+      hit[1],
+      "the initial title cursor can return to " .. hit[2]
+    )
+  end
+  for _, hit in ipairs { { 4, "Ledger" }, { 5, "Shift" } } do
+    local col = session.content.lines[title]:find(hit[2], 1, true) - 1
+    vim.api.nvim_win_set_cursor(render_win, { title, col })
+    echo_from_render(session, render_win)
+    assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], hit[1], "cursor inside " .. hit[2])
+  end
+  vim.api.nvim_win_set_cursor(render_win, { title, session.content.lines[title]:find("Ledger", 1, true) - 1 })
+  vim.cmd.close()
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 4, "closing immediately returns to the selected word")
+  cleanup(source)
+end)
+
+test("source navigation chooses a shared table header and preserves its active fragment", function()
+  local source, source_win, render_win, session = open_split {
+    "Dispatch",
+    "",
+    "> - Route north south east west TAIL | Lead",
+    ">   --- | ---",
+    ">   Banyan | Wren",
+  }
+  local first, tail = assert(render_line_of(session, "Route")), assert(render_line_of(session, "TAIL"))
+  assert_true(tail > first, "the header wraps to another row")
+  local marker = first - 1
+  assert_eq(session.content.source_line_map[marker], 3, "the marker shares the header source")
+  assert_eq(session:source_to_rendered(3), first, "opening the preview targets the header")
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  vim.api.nvim_win_set_cursor(render_win, { marker, 0 })
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], first, "source sync moves off the marker")
+  local position = { tail, session.content.lines[tail]:find("TAIL", 1, true) - 1 }
+  vim.api.nvim_win_set_cursor(render_win, position)
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win), position, "source sync keeps the reader's header fragment")
+  cleanup(source, render_win)
+end)
+
+test("both split cursors stay on the physical row of a wrapped pipe-table cell", function()
+  local source, source_win, render_win, session = open_split {
+    "# Handoff",
+    "",
+    "> 資產負責團隊 | 值班主管狀態 | 文件",
+    "> --- | --- | ---",
+    "> A|B|[夜班備援交接聯絡表尾](phones.md#night)",
+    "> C|D|第二筆",
+  }
+  local tail = render_line_of(session, "尾")
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], 5, "the last cell fragment belongs to record A")
+  local marks = vim.api.nvim_buf_get_extmarks(source, vim.api.nvim_create_namespace "md_render_shadow", 0, -1, {})
+  assert_eq(marks[1] and marks[1][2] + 1, 5, "the shadow highlights the same record")
+
+  -- A fresh source sync must also recognize the last fragment as part of A.
+  vim.api.nvim_win_set_cursor(source_win, { 5, 0 })
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], tail, "the preview stays on the same fragment")
+
+  -- A search followed immediately by :q may leave no time for CursorMoved.
+  vim.api.nvim_win_set_cursor(source_win, { 6, 0 })
+  session._sync_from_source(source_win)
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  vim.cmd.close()
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 5, "closing the split leaves the source on A")
+  cleanup(source)
+end)
+
+test("a converted HTML table keeps its source interpolation when a footnote moves to the footer", function()
+  local lines = {
+    "# Handoff",
+    "",
+    "<!-- no definition -->",
+    "",
+    "<table>",
+    "<tr><th>Team</th><th>Contact</th></tr>",
+    "<tr><td>A</td><td>Primary</td></tr>",
+    '<tr><td>B</td><td><a href="notes.md">Reserve</a></td></tr>',
+    "</table>",
+    "",
+    "After",
+  }
+  local source, source_win, render_win, session = open_split(lines)
+  local line = render_line_of(session, "Reserve")
+  assert_true(session.content.table_lines[line - 1], "Reserve is displayed in a table")
+  local interpolated = math.floor(session:rendered_to_source_f(line) + 0.5)
+  assert_true(interpolated > session:rendered_to_source(line), "HTML rows share the opening tag's source")
+  local col = session.content.lines[line]:find("Reserve", 1, true) - 1
+  vim.api.nvim_win_set_cursor(render_win, { line, col })
+  assert_eq(require("md-render.links").at(session.buf, session.ns, line - 1, col), "notes.md", "Reserve is a link")
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the source cursor advances inside the HTML")
+  local projection = {}
+  for src = 5, 9 do
+    projection[src] = session:source_to_rendered_f(src)
+  end
+  cleanup(source, render_win)
+
+  lines[3] = "[^shift]: Monday."
+  local with_note, _, note_win, note_session = open_split(lines)
+  for src = 5, 9 do
+    assert_eq(note_session:source_to_rendered_f(src), projection[src], "the HTML projection is stable at " .. src)
+  end
+  cleanup(with_note, note_win)
+end)
+
+test("a joined link keeps each label byte on its physical source line in a split", function()
+  local source, source_win, render_win, session = open_split {
+    "# Handoff",
+    "",
+    "> [Bin](#end) [NORTH",
+    "> WEST brass anchor parts replacement TAIL](#end) ready.",
+    "",
+    "## End",
+  }
+  local function read(word)
+    assert(vim.fn.search(word, "cw") > 0, word)
+    echo_from_render(session, render_win)
+    return vim.api.nvim_win_get_cursor(render_win)
+  end
+  local function source_line()
+    return vim.api.nvim_win_get_cursor(source_win)[1]
+  end
+  local function shadow_line()
+    local ns = vim.api.nvim_create_namespace "md_render_shadow"
+    local marks = vim.api.nvim_buf_get_extmarks(source, ns, 0, -1, {})
+    return marks[1] and marks[1][2] + 1
+  end
+
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  session._sync_from_source(source_win)
+  local first = read "NORTH"
+  assert_eq(source_line(), 3, "first label word belongs to the opening line")
+  local second = read "WEST"
+  assert_eq(second[1], first[1], "both source lines share this rendered row")
+  assert_eq(source_line(), 4, "moving horizontally follows the word on the second line")
+  assert_eq(shadow_line(), 4, "source shadow follows the same word")
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win), second, "source sync keeps the byte already on this line")
+  read "Bin"
+  assert_eq(source_line(), 3, "the other link on this row keeps its own source")
+  local tail = read "TAIL"
+  assert_true(tail[1] > second[1], "the label wraps")
+  assert_eq(source_line(), 4, "the final wrapped label fragment belongs to the second source line")
+  local plain = read "ready"
+  local interpolated = math.floor(session:rendered_to_source_f(plain[1]) + 0.5)
+  assert_true(interpolated ~= 4, "ordinary text and the label have different mappings on this row")
+  assert_eq(source_line(), interpolated, "text after the link keeps interpolated scrolling")
+
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  session._sync_from_source(source_win)
+  vim.api.nvim_win_set_cursor(render_win, second)
+  vim.cmd.close()
+  assert_eq(source_line(), 4, "closing before CursorMoved still returns to the active label byte")
+  cleanup(source)
+end)
+
+test("rapid render motions keep the last physical source line while echoes preserve editor columns", function()
+  local source, source_win, render_win, session = open_split {
+    "| Radio | Item |",
+    "| --- | --- |",
+    "| North | A |",
+    "| South | B |",
+    "",
+    "Read [first](#end)",
+    "or [second](#end).",
+    "",
+    "# End",
+  }
+  local function read(word)
+    assert(vim.fn.search(word, "cw") > 0, word)
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = session.buf })
+    return vim.api.nvim_win_get_cursor(source_win)[1]
+  end
+
+  vim.api.nvim_set_current_win(source_win)
+  vim.api.nvim_win_set_cursor(source_win, { 3, 4 })
+  clear_sync_locks()
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = source })
+  assert_true(session._syncing, "source sync still holds its lock")
+  vim.api.nvim_set_current_win(render_win)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = session.buf })
+  assert_eq(vim.api.nvim_win_get_cursor(source_win), { 3, 4 }, "the renderer's own write preserves the editor column")
+
+  assert_eq(read "South", 4, "a new table record inside the lock moves the source")
+  assert_eq(read "North", 3, "returning to a previously written record is another reader motion")
+  assert_eq(read "first", 6, "the first label on a joined row owns its source")
+  assert_eq(read "second", 7, "moving to the next label on the same row keeps the final source")
+  vim.api.nvim_set_current_win(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 7, "returning to the editor starts on that final label")
+  vim.api.nvim_win_set_cursor(source_win, { 9, 2 })
+  assert(
+    vim.wait(250, function()
+      return not session._syncing
+    end),
+    "split sync unlocks"
+  )
+  assert_eq(vim.api.nvim_win_get_cursor(source_win), { 9, 2 }, "the unlock preserves the user's new editor position")
   cleanup(source, render_win)
 end)
 

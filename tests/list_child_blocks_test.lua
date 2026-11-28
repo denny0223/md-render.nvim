@@ -211,6 +211,85 @@ test("multiline item Setext titles close only their accepted paragraph owner", f
   end
 end)
 
+test("indented code after a quoted list uses the remaining container", function()
+  local payload = "**copy** [text](#target)"
+  for _, indent in ipairs { "    ", "\t" } do
+    local c, spans = build { "> - > item", ">", indent .. payload, "", "[outside](#ok)" }
+    eq(c.lines, { "│ • ", "│   │ item", "│   ", payload, "", "outside" }, "literal bytes after the quote")
+    eq(style(spans, "String"), { { 3, 3, 0, #payload, payload } }, "literal span maps to the indented source row")
+    eq(style(spans, "Bold"), {}, "literal asterisks leave the text unstyled")
+    eq(targets(c), { { 5, "outside", "#ok" } }, "only the link outside code is active")
+  end
+  local c = build { "> - > item", ">", ">   " .. payload }
+  eq(c.lines[4], "│   copy text", "an explicit quote marker can continue the item after a blank")
+  eq(targets(c), { { 3, "text", "#target" } }, "the marked continuation keeps its link")
+  c = build { "> - > item", "    " .. payload }
+  eq(c.lines[2], "│   │ item copy text", "an open paragraph can continue without its quote marker")
+  eq(targets(c), { { 1, "text", "#target" } }, "the lazy continuation keeps its link")
+  c = build { "- > - item", "  >", "    " .. payload }
+  eq(c.lines[4], "    copy text", "a surviving outer list consumes its own indent")
+  eq(targets(c), { { 3, "text", "#target" } }, "the outer item's paragraph keeps its link")
+end)
+
+test("HTML delimiters stay visible in indented code after a quoted list", function()
+  for _, tags in ipairs { { "<!--", "-->" }, { "<div>", "</div>" } } do
+    local literal = { tags[1], "[r]: #draft", "Witness [Hot](#draft) *Accent*", tags[2] }
+    local source = { "> - > Para", ">" }
+    for _, line in ipairs(literal) do
+      source[#source + 1] = "    " .. line
+    end
+    vim.list_extend(source, { "", "[r]", "", "[r]: #signed" })
+    local c = build(source, { max_width = 60 })
+    eq(vim.list_slice(c.lines, 4, 7), literal, "both delimiters and every code row stay visible")
+    eq(vim.list_slice(c.source_line_map, 4, 7), { 3, 4, 5, 6 }, "code rows keep their physical source")
+    eq(targets(c), { { 8, "r", "#signed" } }, "only the real definition supplies an active target")
+  end
+end)
+
+test("a definition-only item closes on an unindented blank after its paragraph", function()
+  local payload = "[Go](#t)"
+  for _, prefix in ipairs { "", "> " } do
+    for _, case in ipairs {
+      { { "- [r]: #u", "", "" }, true },
+      { { "- [r]: #u", "  ", " " }, true },
+      { { "- [r]: #u", "", "  ", "" }, true },
+      { { "- [r]:", "  #u", "  'a", "  title'", "  [s]: #v", "", "" }, true },
+      { { "- [s]: #v", "", "  [r]: #u", "", "" }, true },
+      { { "-", "  [r]: #u", "", "" }, true },
+      { { "- sibling", "- [r]: #u", "", "" }, true },
+      { { "- [r]: #u", "" }, false },
+      { { "- [r]: #u", "", "  " }, false },
+      { { "- [r]: #u", "  ", "  " }, false },
+      { { "- [r]: #u", "", "\t" }, false },
+      { { "- [r]: #u", "  paragraph", "", "" }, false },
+      { { "- earlier", "", "  [r]: #u", "", "" }, false },
+    } do
+      local source = {}
+      for _, line in ipairs(case[1]) do
+        source[#source + 1] = prefix .. line
+      end
+      local row = #source + 1
+      vim.list_extend(source, { prefix .. "    " .. payload, "", "[r]" })
+      local c, spans = build(source)
+      local links = { { row + 2, "r", "#u" } }
+      if case[2] then
+        local rendered = vim.fn.index(c.source_line_map, row) + 1
+        eq(c.lines[rendered], (prefix == "" and "" or "│     ") .. payload, "literal text: " .. vim.inspect(source))
+        eq(style(spans, "String")[1][2], row, "code style maps to the physical Markdown row")
+      else
+        table.insert(links, 1, { row, "Go", "#t" })
+      end
+      eq(targets(c), links, "item and reference targets: " .. vim.inspect(source))
+    end
+  end
+end)
+
+test("closing an empty nested item retains the parent list's content column", function()
+  local c = build { "- parent", "  - [r]: #u", "", "", "    [Go](#t)", "", "      [literal](#v)", "", "[r]" }
+  eq(targets(c), { { 5, "Go", "#t" }, { 9, "r", "#u" } }, "parent paragraph stays active and its code stays literal")
+  eq(c.lines[vim.fn.index(c.source_line_map, 7) + 1], "  [literal](#v)", "indented code keeps the parent margin")
+end)
+
 test("CM318 fenced children preserve every literal payload row and sibling", function()
   for _, lang in ipairs { "", "lua" } do
     local c, spans = build { "- a", "- ```" .. lang, "  b", "", "", "  ```", "- c" }
@@ -400,6 +479,37 @@ test("quoted child fences retain literal payload and owner margins", function()
     eq(c.code_blocks[1].source_lines, case[5], "quoted exact literal payload")
     eq(heading_ranks(spans), {}, "quoted code owns heading syntax")
   end
+end)
+
+test("a quoted thematic break keeps its own source row and container margins", function()
+  for _, case in ipairs {
+    { "> - [r]:", "> ---", "│ " },
+    { "> - [r]:", "> - - -", "│ " },
+    { "> > - [r]:", "> > ***", "│ │ " },
+    { "> a", ">    ***", "│ " },
+    { "> - item", ">   _ _ _", "│   " },
+    { "> - > item", ">   > ***", "│   │ " },
+  } do
+    local c = build({ case[1], case[2] }, { indent = "  " })
+    local prefix = "  " .. case[3]
+    eq(c.lines[#c.lines], prefix .. string.rep("─", 24 - vim.fn.strdisplaywidth(prefix)), "rule fits its container")
+    eq(c.source_line_map[#c.lines], 2, "physical rule row")
+    eq(c.heading_labels, {}, "standalone rule has no heading")
+    eq(targets(c), {}, "rule cannot supply a reference destination")
+  end
+
+  for _, case in ipairs { { "> a", ">     ***", "│ a ***" }, { "> - a", ">       ***", "│ • a ***" } } do
+    eq(build({ case[1], case[2] }).lines, { case[3] }, "four relative columns continue the open paragraph")
+  end
+  local c = build { "> - [r]:", ">   ---" }
+  eq(c.heading_labels[2], "## [r]:", "underline inside the item remains a Setext heading")
+  local spans
+  c, spans = build { ">     ---" }
+  eq(c.lines, { "│     ---" }, "four columns of quote content open literal code")
+  eq(style(spans, "String"), { { 0, 1, #"│ ", #"│     ---", "    ---" } }, "literal code highlight")
+  c, spans = build { "> [!NOTE]", "> ***" }
+  eq(c.lines[2], "│ " .. string.rep("─", 22), "rule remains inside the callout")
+  eq(style(spans, "MdRenderAlertNoteBg")[2][2], 2, "callout background covers its divider")
 end)
 
 test("tasks, media, thematic precedence and fold exits keep their behavior", function()

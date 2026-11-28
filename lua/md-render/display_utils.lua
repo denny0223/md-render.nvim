@@ -12,6 +12,43 @@ function M.usable_win_width(win)
   return math.max(1, vim.api.nvim_win_get_width(win) - (info and info.textoff or 0))
 end
 
+--- Locate the visible content when its rendered row has an ambiguous source.
+---@param line integer 1-indexed source row
+---@return integer? row, integer? col 1-indexed rendered row and 0-indexed byte
+function M.preferred_source_position(content, line)
+  local row = content.preferred_source_rows and content.preferred_source_rows[line]
+    or content.footnote_rows and content.footnote_rows[line]
+  if not row then return end
+  local point = content.heading_positions and content.heading_positions[row]
+  if point and point.sources then
+    for _, run in ipairs(point.sources.runs) do
+      if run.source_line == line and run.col < point.length then return row, point.col + run.col end
+    end
+  end
+  return row, 0
+end
+
+--- Center a picker grep hit on its rendered line.
+---@param win integer
+---@param line integer
+function M.scroll_to_picker_line(win, line, content)
+  local map = content.source_line_map
+  if not map then return end
+  local target, col = M.preferred_source_position(content, line)
+  if not target then
+    target = 1
+    while target < #map and map[target] < line do
+      target = target + 1
+    end
+  end
+  target = math.min(target, vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win)))
+  local top = math.max(1, target - math.floor(vim.api.nvim_win_get_height(win) / 2))
+  vim.api.nvim_win_call(win, function()
+    vim.fn.winrestview { topline = top }
+  end)
+  vim.api.nvim_win_set_cursor(win, { target, col or 0 })
+end
+
 local function show_image_error(buf, ns, placement, reason)
   local count = vim.api.nvim_buf_line_count(buf)
   if placement.line >= count then return end

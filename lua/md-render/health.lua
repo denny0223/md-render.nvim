@@ -19,10 +19,20 @@ function M.check()
   health.info("Mermaid npx fallback: " .. tostring(config.mermaid_allow_npx ~= false))
 
   health.start "Icons"
-  local icons = require "md-render.icons"
-  health.info("Icon style: " .. icons.config().style .. "; configure before opening previews")
-  health.info "Icon fonts are configured in the terminal; see :help md-render-icons"
-  if icons.config().style == "unicode" and not vim.o.emoji then
+  local icons = require("md-render.icons").config()
+  if icons.requested_style == "auto" then
+    local choice = icons.pending and "would select " or "selected "
+    local reason = icons.style == "nerd" and "g:have_nerd_font enabled" or "no enabled g:have_nerd_font preference"
+    health.info("Icon style: auto " .. choice .. icons.style .. " (" .. reason .. ")")
+  else
+    health.info("Icon style: " .. icons.style)
+  end
+  if icons.style == "nerd" then
+    health.info 'If icons are missing or look wrong, choose style = "unicode" in :help md-render-icons'
+  else
+    health.info "If icons are missing, check the emoji font in the terminal displaying Neovim. See :help md-render-icons"
+  end
+  if icons.style == "unicode" and not vim.o.emoji then
     health.warn "Unicode icons expect 'emoji'; use :set emoji and reopen previews"
   end
 

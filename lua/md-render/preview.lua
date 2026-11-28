@@ -355,6 +355,7 @@ end
 ---@field expand_state table<integer, boolean>
 ---@field content MdRender.Content    -- current rendered content
 ---@field file_icons table<string, table> -- file icon dependencies of the last full render
+---@field icon_style? string           -- effective style when this content used an icon
 ---@field win? integer                -- bound render window (if any)
 ---@field image_state? MdRender.ImageState
 ---@field text_size_state? MdRender.TextSizeState|MdRender.HeadingImageState
@@ -501,7 +502,7 @@ local function render_settings(buf, opts, content)
     vim.o.ambiwidth,
     vim.o.casemap,
     os.setlocale(nil, "ctype"),
-    vim.o.emoji,
+    emoji = vim.o.emoji,
     vim.o.display,
     vim.o.isprint,
     vim.o.termguicolors,
@@ -511,7 +512,6 @@ local function render_settings(buf, opts, content)
     vim.bo[buf].tabstop,
     vim.bo[buf].vartabstop,
     vim.fn.getcellwidths(),
-    require("md-render.icons").config().style,
     vim.deepcopy(require("md-render.text_size").config()),
     vim.deepcopy(require("md-render.image").config()),
   }
@@ -520,7 +520,7 @@ end
 local function build_session_content(session)
   return vim.api.nvim_buf_call(session.buf, function()
     local content
-    content, session.file_icons =
+    content, session.file_icons, session.icon_style =
       require("md-render.icons").collect_file_icons(MdPreview.build_content, session.source_lines, session.opts)
     session.render_settings = render_settings(session.buf, session.opts, content)
     return content
@@ -635,6 +635,30 @@ function Session:refresh_source()
     return changed
   end
   return false
+end
+
+function Session:icons_changed()
+  local icons = require "md-render.icons"
+  if
+    self.icon_style
+    and (
+      not self.render_settings
+      or self.render_settings.emoji ~= vim.o.emoji
+      or self.icon_style ~= icons.config().style
+    )
+  then
+    return true
+  end
+  return icons.file_icons_changed(self.file_icons)
+end
+
+function Session:refresh_cached_content(icons_current)
+  if not vim.api.nvim_buf_is_valid(self.source_bufnr) then return end
+  if self:refresh_source() or self.dirty or (not icons_current and self:icons_changed()) then
+    self:rebuild()
+    return true
+  end
+  if self.icon_style and self:is_visible() then require("md-render.icons").use_style(self.icon_style) end
 end
 
 --- Rebuild render content from the current source_lines and apply it.
@@ -1280,8 +1304,12 @@ local function update_paragraph(session, change)
   if change.tick ~= vim.api.nvim_buf_get_changedtick(session.source_bufnr) then return false end
   local line = vim.api.nvim_buf_get_lines(session.source_bufnr, change.row - 1, change.row, false)[1]
   local pair = vim.api.nvim_buf_call(session.buf, function()
-    if not vim.deep_equal(render_settings(session.buf, session.opts, content), session.render_settings) then return end
-    if require("md-render.icons").file_icons_changed(session.file_icons) then return end
+    if
+      not vim.deep_equal(render_settings(session.buf, session.opts, content), session.render_settings)
+      or session:icons_changed()
+    then
+      return
+    end
     return {
       MdPreview.build_content({ session.source_lines[change.row] }, session.opts),
       MdPreview.build_content({ line }, session.opts),
@@ -2249,17 +2277,17 @@ local function install_render_buf_guards(session)
         set_preview_wrap(session.buf, session.content)
       end
 
-      -- Mirror the stale-content check from get_or_create_session
-      -- so paths that swap to the render buf without going through
-      -- MdPreview.toggle (jumplist Ctrl-O / Ctrl-I, :buffer, :b#, etc.)
-      -- still see fresh content, including edits made without TextChanged.
-      if vim.api.nvim_buf_is_valid(session.source_bufnr) then
-        local current = vim.api.nvim_buf_get_lines(session.source_bufnr, 0, -1, false)
-        if session.dirty or not vim.deep_equal(current, session.source_lines) then
-          session:refresh_source()
-          session:rebuild()
-          session:refresh_images()
-        end
+      local function refresh(icons_current)
+        if session:refresh_cached_content(icons_current) then session:refresh_images() end
+      end
+      if session:icons_changed() then
+        -- A native jump sets its saved row after BufEnter. Reflow once the
+        -- cursor is there so rebuild can map that row into the new layout.
+        vim.schedule(function()
+          if vim.api.nvim_buf_is_valid(session.buf) and session:is_visible() then refresh() end
+        end)
+      else
+        refresh(true)
       end
     end,
   })
@@ -2398,15 +2426,7 @@ get_or_create_session = function(source_bufnr, opts, cache)
       session._explicit_max_width = true
       session.dirty = true
     end
-    -- Keep render content in sync with the latest source state.
-    -- Live-update normally clears `dirty`, but fall back to a content
-    -- comparison so that direct `nvim_buf_set_lines` (which may not fire
-    -- TextChanged in headless contexts) is still picked up here.
-    local current = vim.api.nvim_buf_get_lines(session.source_bufnr, 0, -1, false)
-    if session.dirty or not vim.deep_equal(current, session.source_lines) then
-      session:refresh_source()
-      session:rebuild()
-    end
+    session:refresh_cached_content()
     return session
   end
 

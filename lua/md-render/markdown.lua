@@ -355,6 +355,12 @@ end
 
 local pad_icon = icons.pad_icon
 
+local function media_icon_prefix(path, kind, semantic)
+  if semantic then return "" end
+  local icon, hl = icons.get_image_icon(path, kind)
+  return pad_icon(icon) .. " ", hl
+end
+
 --- Heading level icons (nf-md-format_header_1 .. _6)
 local HEADING_ICONS = { "󰉫", "󰉬", "󰉭", "󰉮", "󰉯", "󰉰" }
 
@@ -620,14 +626,12 @@ local function process_embeds(
         local target = inner:match "^([^|#]+)" or inner
         local source_target = decode_url(restore_source(restore_source(target, hard_break_spans), emphasis_spans))
         local ext = source_target:match "%.(%w+)$"
-        local icons_mod = require "md-render.icons"
-        local raw_icon, embed_icon_hl
+        local icon, embed_icon_hl
         if ext and IMAGE_EXTENSIONS[ext:lower()] then
-          raw_icon, embed_icon_hl = icons_mod.get_image_icon(source_target)
+          icon, embed_icon_hl = media_icon_prefix(source_target, "image", semantic)
         else
-          raw_icon = "📎"
+          icon = semantic and "" or pad_icon "📎" .. " "
         end
-        local icon = semantic and "" or icons_mod.pad_icon(raw_icon) .. " "
         local display = icon .. target
         if sources then
           local value = sources:slice(i + 2, i + 2 + #target)
@@ -637,7 +641,7 @@ local function process_embeds(
 
         local start_col = #processed
         processed = processed .. display
-        if embed_icon_hl and not semantic then
+        if embed_icon_hl then
           table.insert(highlights, { col = start_col, end_col = start_col + #icon - 1, hl = embed_icon_hl })
         end
         table.insert(
@@ -1558,9 +1562,7 @@ local function process_html_tags(text, highlights, links, decode_url, keep_rows,
             src = decode_url(src)
             local alt, quoted, alt_first = inline.html_attribute(img_tag, "alt")
             if not quoted then alt = nil end
-            local icons_mod = require "md-render.icons"
-            local raw_img_icon, img_icon_hl = icons_mod.get_image_icon(src)
-            local img_icon = semantic and "" or icons_mod.pad_icon(raw_img_icon) .. " "
+            local img_icon, img_icon_hl = media_icon_prefix(src, "image", semantic)
             local display = semantic and (alt or "") or img_icon .. ((alt and alt ~= "") and alt or display_name)
             if keep_rows then display = display:gsub("[\r\n]", " ") end
             local label = semantic and (alt or "") or ((alt and alt ~= "") and alt or display_name)
@@ -1568,7 +1570,7 @@ local function process_html_tags(text, highlights, links, decode_url, keep_rows,
             local tag_rows = remove_tag(i - 1, img_tag, #display, media_sources(i - 1, label, first, img_icon))
             local start_col = #processed
             processed = processed .. display
-            if img_icon_hl and not semantic then
+            if img_icon_hl then
               table.insert(highlights, { col = start_col, end_col = start_col + #img_icon - 1, hl = img_icon_hl })
             end
             add_link_highlight(highlights, start_col + #img_icon, start_col + #display, src)
@@ -1593,9 +1595,7 @@ local function process_html_tags(text, highlights, links, decode_url, keep_rows,
             local display_name = src:match "([^/]+)$" or src
             local basename_first = src_first + #src - #display_name
             src = decode_url(src)
-            local icons_mod = require "md-render.icons"
-            local raw_icon, icon_hl = icons_mod.get_image_icon(src, "video")
-            local img_icon = semantic and "" or icons_mod.pad_icon(raw_icon) .. " "
+            local img_icon, icon_hl = media_icon_prefix(src, "video", semantic)
             local display = semantic and "" or img_icon .. display_name
             if keep_rows then display = display:gsub("[\r\n]", " ") end
             local label = semantic and "" or display_name
@@ -1603,7 +1603,7 @@ local function process_html_tags(text, highlights, links, decode_url, keep_rows,
               remove_tag(i - 1, video_tag, #display, media_sources(i - 1, label, basename_first, img_icon))
             local start_col = #processed
             processed = processed .. display
-            if icon_hl and not semantic then
+            if icon_hl then
               table.insert(highlights, { col = start_col, end_col = start_col + #img_icon - 1, hl = icon_hl })
             end
             add_link_highlight(highlights, start_col + #img_icon, start_col + #display, src)

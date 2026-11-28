@@ -1,5 +1,5 @@
 --- Icon resolution for md-render.nvim
---- Uses icon providers or built-in icons, with an explicit Unicode fallback mode.
+--- Uses icon providers or built-in icons in the selected style.
 local M = {}
 
 --- Nerd Font icon mapping for common file extensions.
@@ -129,21 +129,50 @@ local UNICODE_CALLOUT_ICONS = {
   QUOTE = "💬",
 }
 
-local config = { style = "nerd" }
+local config = { style = "nerd", requested_style = "nerd", pending = false }
+local collectors = {}
+
+-- Diagnostics can show the current preference without choosing it for the next render.
+local function current_style()
+  if config.pending then
+    local preference = vim.g.have_nerd_font
+    config.style = (preference == true or preference == 1) and "nerd" or "unicode"
+  end
+  return config.style
+end
+
+-- A displayed icon fixes the style, including when a preview reuses its rendered text.
+---@param style "nerd"|"unicode"
+function M.use_style(style)
+  if config.pending then
+    config.style, config.pending = style, false
+  end
+  local used = collectors[coroutine.running() or false]
+  if used then used.style = style end
+end
+
+local function rendered_icon(style, icon)
+  if icon and icon ~= "" then M.use_style(style) end
+  return icon
+end
 
 --- Configure icons before opening a preview.
----@param opts? {style?: "nerd"|"unicode"}
+---@param opts? {style?: "auto"|"nerd"|"unicode"}
 function M.setup(opts)
   opts = opts or {}
   assert(type(opts) == "table", "icons.setup expects a table")
   if opts.style ~= nil then
-    assert(opts.style == "nerd" or opts.style == "unicode", "icons.style must be nerd or unicode")
-    config.style = opts.style
+    local style = opts.style
+    assert(style == "auto" or style == "nerd" or style == "unicode", "icons.style must be auto, nerd or unicode")
+    config.requested_style = style
+    config.pending = style == "auto"
+    config.style = config.pending and current_style() or style
   end
 end
 
----@return {style: "nerd"|"unicode"}
+---@return {style: "nerd"|"unicode", requested_style: "auto"|"nerd"|"unicode", pending: boolean}
 function M.config()
+  current_style()
   return config
 end
 
@@ -160,8 +189,8 @@ local function contains_private_use(icon)
   return false
 end
 
-local function accepts_provider_icon(icon)
-  return icon and (config.style == "nerd" or (type(icon) == "string" and not contains_private_use(icon)))
+local function accepts_provider_icon(icon, style)
+  return icon and (style == "nerd" or (type(icon) == "string" and not contains_private_use(icon)))
 end
 
 --- Pad one-cell icon text to two display cells.
@@ -172,19 +201,27 @@ function M.pad_icon(icon)
   return icon
 end
 
-local function lookup_file(filename)
+local function icon_provider(name, providers)
+  if providers and providers[name] ~= nil then return providers[name] end
+  local ok, provider = pcall(require, name)
+  provider = ok and provider
+  if providers then providers[name] = provider end
+  return provider
+end
+
+local function lookup_file(filename, style, providers)
   -- Try nvim-web-devicons
-  local ok, devicons = pcall(require, "nvim-web-devicons")
-  if ok then
+  local devicons = icon_provider("nvim-web-devicons", providers)
+  if devicons then
     local icon, hl = devicons.get_icon(filename, nil, { default = false })
-    if accepts_provider_icon(icon) then return icon, hl, "nvim-web-devicons" end
+    if accepts_provider_icon(icon, style) then return icon, hl, "nvim-web-devicons" end
   end
 
   -- Try mini.icons
-  local ok2, mini_icons = pcall(require, "mini.icons")
-  if ok2 then
+  local mini_icons = icon_provider("mini.icons", providers)
+  if mini_icons then
     local ok3, icon, hl = pcall(mini_icons.get, "file", filename)
-    if ok3 and accepts_provider_icon(icon) then return icon, hl, "mini.icons" end
+    if ok3 and accepts_provider_icon(icon, style) then return icon, hl, "mini.icons" end
   end
 
   -- Built-in fallback: check special filenames first
@@ -198,9 +235,7 @@ local function lookup_file(filename)
     ext = ext:lower()
     local icon = file_ext_icons[ext]
     if icon then
-      if config.style == "unicode" and icon ~= "" then
-        icon = ext == "svg" and UNICODE_IMAGE_ICON or UNICODE_FILE_ICON
-      end
+      if style == "unicode" and icon ~= "" then icon = ext == "svg" and UNICODE_IMAGE_ICON or UNICODE_FILE_ICON end
       return icon, nil, "builtin"
     end
   end
@@ -209,47 +244,45 @@ local function lookup_file(filename)
   return "", nil, "generic"
 end
 
--- A provider may load or change its glyphs between edits. Record the actual
--- lookups, including embedded media, while rendering this document.
-local collectors = {}
+-- Record this document's style and file lookups, including embedded media.
 function M.collect_file_icons(render, ...)
   local thread = coroutine.running() or false
-  local previous, used = collectors[thread], {}
+  local previous, used = collectors[thread], { files = {} }
   collectors[thread] = used
   local ok, content = pcall(render, ...)
   collectors[thread] = previous
   if not ok then error(content, 0) end
-  return content, used
+  return content, used.files, used.style
 end
 
-local function resolve_file(filename)
-  local icon, hl, source = lookup_file(filename)
+local function resolve_file(filename, style)
+  local icon, hl, source = lookup_file(filename, style)
   local used = collectors[coroutine.running() or false]
-  if used then used[filename] = { icon = icon, hl = hl, source = source } end
+  if used then used.files[filename] = { icon = icon, hl = hl, source = source } end
   return icon, hl, source
 end
 
 function M.file_icons_changed(used)
+  if not next(used) then return false end
+  -- Probe each optional module once per check so the next reopen can still discover it.
+  local providers, style = {}, current_style()
   for name, previous in pairs(used) do
-    local icon, hl, source = lookup_file(name)
+    local icon, hl, source = lookup_file(name, style, providers)
     -- Unicode media treats built-in icons differently from provider icons.
     if icon ~= previous.icon or hl ~= previous.hl or source ~= previous.source then return true end
   end
   return false
 end
 
-local function resolve_media(path, kind)
-  assert(kind == nil or kind == "image" or kind == "video", "media icon kind must be image or video")
+local function resolve_media(path, kind, style)
   -- Extract basename from path or URL (strip query string / fragment)
   local clean = path:gsub("[?#].*$", "")
   local base = clean:match "([^/]+)$" or clean
   if base ~= "" then
-    local icon, hl, source = resolve_file(base)
-    if icon ~= "" and (config.style == "nerd" or source ~= "builtin") then return icon, hl, source end
+    local icon, hl, source = resolve_file(base, style)
+    if icon ~= "" and (style == "nerd" or source ~= "builtin") then return icon, hl, source end
   end
-  if config.style == "unicode" then
-    return kind == "video" and UNICODE_VIDEO_ICON or UNICODE_IMAGE_ICON, nil, "generic"
-  end
+  if style == "unicode" then return kind == "video" and UNICODE_VIDEO_ICON or UNICODE_IMAGE_ICON, nil, "generic" end
   return DEFAULT_IMAGE_ICON, nil, "generic"
 end
 
@@ -258,8 +291,9 @@ end
 ---@return string icon
 ---@return string? hl_group
 function M.get_file_icon(filename)
-  local icon, hl = resolve_file(filename)
-  return icon, hl
+  local style = current_style()
+  local icon, hl = resolve_file(filename, style)
+  return rendered_icon(style, icon), hl
 end
 
 --- Get an image/video icon; omitted kind retains the original image API.
@@ -268,27 +302,33 @@ end
 ---@return string icon
 ---@return string? hl_group
 function M.get_image_icon(path, kind)
-  local icon, hl = resolve_media(path, kind)
-  return icon, hl
+  assert(kind == nil or kind == "image" or kind == "video", "media icon kind must be image or video")
+  local style = current_style()
+  local icon, hl = resolve_media(path, kind, style)
+  return rendered_icon(style, icon), hl
 end
 
 ---@param key string canonical callout type
 ---@param original_icon string
 ---@return string
 function M.get_callout_icon(key, original_icon)
-  return config.style == "unicode" and UNICODE_CALLOUT_ICONS[key] or original_icon
+  local style = current_style()
+  return rendered_icon(style, style == "unicode" and UNICODE_CALLOUT_ICONS[key] or original_icon)
 end
 
 ---@param state " "|"x"|"X"|"-" parsed task marker
 ---@return string
 function M.get_checkbox_icon(state)
-  return CHECKBOX_ICONS[config.style][state]
+  local style = current_style()
+  return rendered_icon(style, CHECKBOX_ICONS[style][state])
 end
 
 ---@param collapsed boolean
 ---@return string
 function M.get_fold_icon(collapsed)
-  if config.style == "unicode" then return collapsed and "▶️" or "🔽" end
+  local style = current_style()
+  M.use_style(style)
+  if style == "unicode" then return collapsed and "▶️" or "🔽" end
   return collapsed and "󰅂" or "󰅀"
 end
 
@@ -298,18 +338,19 @@ end
 ---@return {style: string, icon: string, hl?: string, source: string, codepoints: string[], width: integer} width is Neovim display cells
 function M.inspect(path, kind)
   assert(kind == nil or kind == "file" or kind == "image" or kind == "video", "icon kind must be file, image or video")
+  local style = current_style()
   local icon, hl, source
   if kind == nil or kind == "file" then
-    icon, hl, source = resolve_file(path)
+    icon, hl, source = resolve_file(path, style)
   else
-    icon, hl, source = resolve_media(path, kind)
+    icon, hl, source = resolve_media(path, kind, style)
   end
   local codepoints = {}
   for _, code in ipairs(vim.fn.str2list(icon)) do
     codepoints[#codepoints + 1] = string.format("U+%04X", code)
   end
   return {
-    style = config.style,
+    style = style,
     icon = icon,
     hl = hl,
     source = source,

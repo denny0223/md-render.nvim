@@ -2116,7 +2116,6 @@ local function strip_container_indent(lines)
         not in_math
         and not paragraph_column
         and not (quote and quote.paragraph)
-        and not (quote and #quote.items > 0)
         and root_ws - root_base >= 4
         and not line:match "^[ \t]*$"
       then

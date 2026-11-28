@@ -211,6 +211,41 @@ test("multiline item Setext titles close only their accepted paragraph owner", f
   end
 end)
 
+test("indented code after a quoted list uses the remaining container", function()
+  local payload = "**copy** [text](#target)"
+  for _, indent in ipairs { "    ", "\t" } do
+    local c, spans = build { "> - > item", ">", indent .. payload, "", "[outside](#ok)" }
+    eq(c.lines, { "│ • ", "│   │ item", "│   ", payload, "", "outside" }, "literal bytes after the quote")
+    eq(style(spans, "String"), { { 3, 3, 0, #payload, payload } }, "literal span maps to the indented source row")
+    eq(style(spans, "Bold"), {}, "literal asterisks leave the text unstyled")
+    eq(targets(c), { { 5, "outside", "#ok" } }, "only the link outside code is active")
+  end
+  local c = build { "> - > item", ">", ">   " .. payload }
+  eq(c.lines[4], "│   copy text", "an explicit quote marker can continue the item after a blank")
+  eq(targets(c), { { 3, "text", "#target" } }, "the marked continuation keeps its link")
+  c = build { "> - > item", "    " .. payload }
+  eq(c.lines[2], "│   │ item copy text", "an open paragraph can continue without its quote marker")
+  eq(targets(c), { { 1, "text", "#target" } }, "the lazy continuation keeps its link")
+  c = build { "- > - item", "  >", "    " .. payload }
+  eq(c.lines[4], "    copy text", "a surviving outer list consumes its own indent")
+  eq(targets(c), { { 3, "text", "#target" } }, "the outer item's paragraph keeps its link")
+end)
+
+test("HTML delimiters stay visible in indented code after a quoted list", function()
+  for _, tags in ipairs { { "<!--", "-->" }, { "<div>", "</div>" } } do
+    local literal = { tags[1], "[r]: #draft", "Witness [Hot](#draft) *Accent*", tags[2] }
+    local source = { "> - > Para", ">" }
+    for _, line in ipairs(literal) do
+      source[#source + 1] = "    " .. line
+    end
+    vim.list_extend(source, { "", "[r]", "", "[r]: #signed" })
+    local c = build(source, { max_width = 60 })
+    eq(vim.list_slice(c.lines, 4, 7), literal, "both delimiters and every code row stay visible")
+    eq(vim.list_slice(c.source_line_map, 4, 7), { 3, 4, 5, 6 }, "code rows keep their physical source")
+    eq(targets(c), { { 8, "r", "#signed" } }, "only the real definition supplies an active target")
+  end
+end)
+
 test("CM318 fenced children preserve every literal payload row and sibling", function()
   for _, lang in ipairs { "", "lua" } do
     local c, spans = build { "- a", "- ```" .. lang, "  b", "", "", "  ```", "- c" }

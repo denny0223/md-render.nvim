@@ -810,17 +810,29 @@ function Session:rendered_to_source_f(r)
   return p1.src + frac * (p2.src - p1.src)
 end
 
---- Concrete render row for a source cursor, including headers that follow a list marker.
+local function source_cursor(session, src)
+  local row, col = display_utils.preferred_source_position(session.content, src)
+  if row then return row, col, true end
+  return math.max(1, math.floor(session:source_to_rendered_f(src) + 0.5)), 0
+end
+
+--- Concrete render row for a source cursor.
 ---@param src_line integer 1-indexed source line
 ---@return integer  1-indexed rendered line
 function Session:source_to_rendered(src_line)
-  local headers = self.content.table_header_rows
-  return headers and headers[src_line]
-    or self.content.footnote_rows and self.content.footnote_rows[src_line]
-    or math.max(1, math.floor(self:source_to_rendered_f(src_line) + 0.5))
+  local row = source_cursor(self, src_line)
+  return row
 end
 
-local function link_source_at(content, rendered_line, col)
+local function source_at_cursor(content, rendered_line, col)
+  if content.heading_lines and content.heading_lines[rendered_line - 1] then
+    local point = content.heading_positions and content.heading_positions[rendered_line]
+    if point and point.sources then
+      local byte = math.min((col or 0) - point.col, point.length - 1)
+      return point.sources:at(byte)
+    end
+    return content.source_line_map and content.source_line_map[rendered_line]
+  end
   local first = col and content.paragraph_link_starts and content.paragraph_link_starts[rendered_line]
   if not first then return nil end
   for index = first, #content.link_metadata do
@@ -839,8 +851,8 @@ end
 ---@param col? integer 0-indexed byte under the cursor when returning to the source
 ---@return integer? 1-indexed source line, or nil if no map exists
 function Session:rendered_to_source(rendered_line, col)
-  local linked = link_source_at(self.content, rendered_line, col)
-  if linked then return linked end
+  local exact = source_at_cursor(self.content, rendered_line, col)
+  if exact then return exact end
   local owner = self.content.source_line_map and self.content.source_line_map[rendered_line]
   if owner then return owner end
   local pts = self:get_sync_points()
@@ -853,7 +865,7 @@ end
 ---@param source_cursor_line integer 1-indexed source line
 function Session:scroll_to_source_line(source_cursor_line)
   if not self.win or not vim.api.nvim_win_is_valid(self.win) then return end
-  local target = self:source_to_rendered(source_cursor_line)
+  local target, col = source_cursor(self, source_cursor_line)
   local buf_lines = vim.api.nvim_buf_line_count(self.buf)
   target = math.max(1, math.min(target, buf_lines))
   local win_height = vim.api.nvim_win_get_height(self.win)
@@ -872,7 +884,7 @@ function Session:scroll_to_source_line(source_cursor_line)
       vim.fn.winrestview { topline = top + 1 }
     end
   end)
-  vim.api.nvim_win_set_cursor(self.win, { target, 0 })
+  vim.api.nvim_win_set_cursor(self.win, { target, col })
 end
 
 --- Update automatic layout bounds; return whether a rebuild is needed.
@@ -1558,7 +1570,7 @@ local function install_scroll_sync(session)
   --- the map, small enough that the two views never visibly part company.
   local TOPLINE_HYSTERESIS = 1
 
-  --- `{ topline, cursor_line, link_owner? }` of a window as it stands right now.
+  --- `{ topline, cursor_line, source_owner? }` of a window as it stands right now.
   ---
   --- Through `winsaveview()`, not `line('w0')`: `w0` *recomputes* the topline
   --- as a side effect, and doing that anywhere near a write undoes the edge
@@ -1572,12 +1584,9 @@ local function install_scroll_sync(session)
     if not vim.api.nvim_win_is_valid(win) then return nil end
     local ok, view = pcall(vim.api.nvim_win_call, win, function()
       local v = vim.fn.winsaveview()
-      local linked
-      local starts = session.content.paragraph_link_starts
-      if starts and starts[v.lnum] and vim.api.nvim_get_current_buf() == session.buf then
-        linked = link_source_at(session.content, v.lnum, v.col)
-      end
-      return { v.topline, v.lnum, linked }
+      local owner
+      if vim.api.nvim_get_current_buf() == session.buf then owner = source_at_cursor(session.content, v.lnum, v.col) end
+      return { v.topline, v.lnum, owner }
     end)
     return ok and view or nil
   end
@@ -1607,7 +1616,7 @@ local function install_scroll_sync(session)
     if not written then return false end
     local view = view_of(win)
     if not view then return false end
-    -- After moving off the written row or link, coming back is a new motion.
+    -- Moving between source owners on the same rendered row is also a new motion.
     if view[2] ~= written[2] or view[3] ~= written[4] then
       session._synced_views[win] = nil
       return false
@@ -1650,7 +1659,7 @@ local function install_scroll_sync(session)
   --- image-occupied buffer lines (e.g. README with kitty image
   --- placeholders), causing the shadow highlight to disappear past
   --- the bottom of the window.
-  local function fan_out(wins, from_win, compute_action, target_cursor, in_sync)
+  local function fan_out(wins, from_win, compute_action, target_cursor, in_sync, target_col)
     if #wins == 0 then return end
     local mapped_cursor = math.max(1, math.floor(target_cursor + 0.5))
     session._synced_views = session._synced_views or {}
@@ -1666,7 +1675,7 @@ local function install_scroll_sync(session)
             -- run, so writing it unprompted drags the cursor to the top of
             -- the block, and a held `j` never escapes it. Leave a cursor that
             -- already stands for the same place where the user put it.
-            local cursor, cursor_col = mapped_cursor, 0
+            local cursor, cursor_col = mapped_cursor, target_col or 0
             local before_view = view_of(w)
             local current, col = unpack(vim.api.nvim_win_get_cursor(w))
             local matches, keep_col = in_sync(current, col)
@@ -1818,7 +1827,7 @@ local function install_scroll_sync(session)
     local content = session.content
     local src = content.footnote_rows and content.source_line_map[row]
     local note = src and content.footnote_rows[src]
-    return link_source_at(content, row, col) or pipe_table_owner(row) or (note and row >= note and src)
+    return source_at_cursor(content, row, col) or pipe_table_owner(row) or (note and row >= note and src)
   end
 
   local function sync_from_source(source_win)
@@ -1834,24 +1843,21 @@ local function install_scroll_sync(session)
     local src_bot_at_edge = source_botline >= source_lines
 
     local render_lines = vim.api.nvim_buf_line_count(session.buf)
-    local header = session.content.table_header_rows and session.content.table_header_rows[source_cursor_line]
-    local note = session.content.footnote_rows and session.content.footnote_rows[source_cursor_line]
-    local target_cursor = math.min(session:source_to_rendered(source_cursor_line), render_lines)
+    local target_cursor, target_col, preferred = source_cursor(session, source_cursor_line)
 
     -- A render cursor that maps back to the source line the user is on is
     -- already pointing at the same place; only the rounding differs.
     local function in_sync(render_line, col)
-      if header then return pipe_table_owner(render_line) == source_cursor_line, col end
-      if note then return render_line >= note and cursor_owner(render_line, col) == source_cursor_line, col end
-      local linked = link_source_at(session.content, render_line, col)
-      local back = linked or pipe_table_owner(render_line) or session:rendered_to_source_f(render_line)
+      if preferred then return cursor_owner(render_line, col) == source_cursor_line, col end
+      local exact = source_at_cursor(session.content, render_line, col)
+      local back = exact or pipe_table_owner(render_line) or session:rendered_to_source_f(render_line)
       back = math.min(math.max(back, 1), source_lines)
-      return math.floor(back + 0.5) == source_cursor_line, linked and col
+      return math.floor(back + 0.5) == source_cursor_line, exact and col
     end
 
     fan_out(render_wins, source_win, function(w, cursor, vcol)
       return pick_action(w, render_lines, cursor, vcol, frac, src_top_at_edge, src_bot_at_edge)
-    end, target_cursor, in_sync)
+    end, math.min(target_cursor, render_lines), in_sync, target_col)
   end
 
   local function sync_from_render(render_win)
@@ -2073,7 +2079,7 @@ local function install_shadow_cursor(session)
   local function compute_source_line(render_line, col)
     local map = session.content.source_line_map
     if not map or render_line < 1 or render_line > #map then return nil end
-    local src = link_source_at(session.content, render_line, col) or map[render_line]
+    local src = source_at_cursor(session.content, render_line, col) or map[render_line]
     if not src or src < 1 then return nil end
     local source_lines = vim.api.nvim_buf_line_count(session.source_bufnr)
     if src > source_lines then src = source_lines end
@@ -3025,8 +3031,8 @@ function Session:install_navigation(source_win, close_handle, source_wo)
             })
             if vim.api.nvim_buf_is_valid(source) then vim.bo[source].bufhidden = bufhidden end
             if not switched then error(switch_err, 0) end
-            local row = math.min(target.session:source_to_rendered(source_line), vim.api.nvim_buf_line_count(0))
-            vim.api.nvim_win_set_cursor(0, { row, 0 })
+            local row, col = source_cursor(target.session, source_line)
+            vim.api.nvim_win_set_cursor(0, { math.min(row, vim.api.nvim_buf_line_count(0)), col })
           end
         end
         return
@@ -3172,11 +3178,16 @@ function Session:follow_file(path, opts)
   if destination.session then
     vim.cmd.buffer(destination.session.buf)
     local row = opts.row
+    local col = 0
     if destination.anchor then
       row = require("md-render.links").anchor_row(destination.anchor, destination.session.content)
     end
-    if row == nil and opts.source_line then row = destination.session:source_to_rendered(opts.source_line) - 1 end
-    if row then vim.api.nvim_win_set_cursor(0, { math.min(row + 1, vim.api.nvim_buf_line_count(0)), 0 }) end
+    if row then
+      row = row + 1
+    elseif opts.source_line then
+      row, col = source_cursor(destination.session, opts.source_line)
+    end
+    if row then vim.api.nvim_win_set_cursor(0, { math.min(row, vim.api.nvim_buf_line_count(0)), col }) end
     return
   end
 

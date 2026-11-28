@@ -40,6 +40,9 @@ local function assert_table_hits(winid, select_hit)
     { 7, "Standalone" },
     { 9, "Monday" },
     { 11, "Closing" },
+    { 14, "Ledger" },
+    { 15, "Shift board" },
+    { 18, "Daybook" },
   } do
     select_hit(hit[1])
     local visible = vim.api.nvim_win_call(winid, function()

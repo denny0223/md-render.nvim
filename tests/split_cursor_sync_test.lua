@@ -458,13 +458,8 @@ test("a heading at the top of a wrapped source is at the top of the preview", fu
   clear_sync_locks()
   vim.cmd "doautocmd CursorMoved"
 
-  -- The heading's block starts with the blank row the renderer puts above it,
-  -- so this is a line or so before the heading text itself.
   local target = session:source_to_rendered(heading)
-  assert_true(
-    math.abs(target - render_line_of(session, "Target heading")) <= 1,
-    "fixture precondition: the heading maps onto its own block"
-  )
+  assert_eq(target, render_line_of(session, "Target heading"), "the source heading maps to its visible text")
   assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], target, "the preview cursor is on the heading")
   assert_true(
     rows_above(render_win, target) <= 1,
@@ -496,11 +491,7 @@ test("a cursor a third of the way down the source is there on the preview too", 
     math.abs(src_frac - dst_frac) <= 2 / height,
     ("the cursor is at the same height: source %.2f, preview %.2f"):format(src_frac, dst_frac)
   )
-  assert_eq(
-    render_cursor,
-    math.floor(session:source_to_rendered_f(cursor) + 0.5),
-    "the preview cursor is on the mapped line"
-  )
+  assert_eq(render_cursor, render_line_of(session, "section 61"), "the preview cursor lands on the heading text")
 
   cleanup(source, render_win)
 end)
@@ -616,6 +607,32 @@ test("wrapped footnotes still point to their definitions and earlier HTML stays 
   assert_true(interpolated > 5 and interpolated <= 8, "the HTML table retains its interior source positions")
   assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the HTML row follows interpolation")
   cleanup(source, render_win)
+end)
+
+test("a Setext title shares a display row but each word retains its physical source", function()
+  local source, source_win, render_win, session =
+    open_split { "Intro.", "", "[route]: contacts.md", "    2. Ledger", "Shift board", "---", "", "Tail." }
+  local title = assert(render_line_of(session, "Ledger"))
+  for _, hit in ipairs { { 4, "Ledger" }, { 5, "Shift" } } do
+    assert_eq(session:source_to_rendered(hit[1]), title, "source selects the visible title for " .. hit[2])
+    vim.api.nvim_win_set_cursor(source_win, { hit[1], 0 })
+    session._sync_from_source(source_win)
+    assert_eq(
+      session:rendered_to_source(unpack(vim.api.nvim_win_get_cursor(render_win))),
+      hit[1],
+      "the initial title cursor can return to " .. hit[2]
+    )
+  end
+  for _, hit in ipairs { { 4, "Ledger" }, { 5, "Shift" } } do
+    local col = session.content.lines[title]:find(hit[2], 1, true) - 1
+    vim.api.nvim_win_set_cursor(render_win, { title, col })
+    echo_from_render(session, render_win)
+    assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], hit[1], "cursor inside " .. hit[2])
+  end
+  vim.api.nvim_win_set_cursor(render_win, { title, session.content.lines[title]:find("Ledger", 1, true) - 1 })
+  vim.cmd.close()
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 4, "closing immediately returns to the selected word")
+  cleanup(source)
 end)
 
 test("source navigation chooses a shared table header and preserves its active fragment", function()

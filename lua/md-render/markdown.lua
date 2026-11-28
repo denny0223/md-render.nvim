@@ -2444,6 +2444,9 @@ Markdown.render = function(
   if heading_level then
     local icon = Markdown.heading_icon_prefix(heading_level)
     local icon_len = #icon
+    if sources and icon_len > 0 then
+      sources:replace { { first = 0, last = 0, value = SourceMap.constant(icon_len, sources:at(0)) } }
+    end
     -- Shift all existing highlights and links by the icon length
     for _, hl in ipairs(highlights) do
       hl.col = hl.col + icon_len

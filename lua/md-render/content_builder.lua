@@ -66,7 +66,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean> table rows (0-indexed) requiring intact borders
----@field table_header_rows? table<integer, integer> first header row (1-based) when preceding output shares its source line
+---@field preferred_source_rows? table<integer, integer> first rendered row containing the heading or table header for a physical source row (both 1-based)
 ---@field html_table_owners? table<integer, boolean> source rows shared by a whole converted HTML table
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
@@ -78,7 +78,7 @@
 ---@field heading_lines table<integer, boolean> heading rows with ordered styles (0-indexed)
 ---@field heading_starts table<integer, boolean> first rendered row of every heading (0-indexed)
 ---@field heading_labels? table<integer, string> complete outline labels keyed by first rendered row (0-indexed)
----@field heading_positions table<integer, {byte: integer, col: integer, length: integer}> heading byte ranges (1-indexed rows)
+---@field heading_positions table<integer, {byte: integer, col: integer, length: integer, sources?: MdRender.SourceMap}> heading byte ranges (1-indexed rows)
 ---@field footnote_rows? table<integer, integer> rendered definition row indexed by physical source, both 1-based
 ---@field reordered_footnote_start? integer first rendered footer row when definitions move out of source order
 ---@field footnote_anchors table<string, integer> anchor name → 0-indexed line number
@@ -98,7 +98,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean>
----@field table_header_rows? table<integer, integer>
+---@field preferred_source_rows? table<integer, integer>
 ---@field html_table_owners? table<integer, boolean>
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
@@ -183,7 +183,7 @@ function ContentBuilder:result()
     callout_folds = self.callout_folds,
     expandable_regions = self.expandable_regions,
     table_lines = self.table_lines,
-    table_header_rows = self.table_header_rows,
+    preferred_source_rows = self.preferred_source_rows,
     html_table_owners = self.html_table_owners,
     image_placements = self.image_placements,
     text_placements = self.text_placements,
@@ -638,8 +638,8 @@ local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_ro
     self.html_table_owners[saved_src_line] = true
   elseif src_offsets[1] == 0 and self.source_line_map[base_line] == saved_src_line then
     -- A list marker or spacer precedes the visible cells on the same physical line.
-    self.table_header_rows = self.table_header_rows or {}
-    self.table_header_rows[saved_src_line] = base_line + 1
+    self.preferred_source_rows = self.preferred_source_rows or {}
+    self.preferred_source_rows[saved_src_line] = base_line + 1
   end
   for i = 1, #lines do
     if per_row_source and src_offsets and src_offsets[i] then
@@ -1236,20 +1236,40 @@ function ContentBuilder:add_markdown_line(
       self.heading_anchors[slug] = lines_before_fn
     end
     local offset = 0
+    local origin = self._current_source_line
+    local icon = markdown.heading_icon_prefix(level)
+    local sources = source_runs and SourceMap.from_runs(#heading_quote + #heading_text, source_runs)
+    self.preferred_source_rows = self.preferred_source_rows or {}
     for row = lines_before_fn, #self.lines - 1 do
       local line = self.lines[row + 1]
       if row == lines_before_fn or line ~= "" then
         self.heading_lines[row] = true
-        local prefix = row == lines_before_fn and (indent .. plain_prefix .. markdown.heading_icon_prefix(level))
+        local prefix = row == lines_before_fn and (indent .. plain_prefix .. icon)
           or (indent .. (line:sub(#indent + 1):match "^%s*" or ""))
         local fragment = line:sub(#prefix + 1)
         local first = heading_text:find(fragment, offset + 1, true)
         if first and fragment ~= "" then
-          self.heading_positions[row + 1] = { byte = first - 1, col = #prefix, length = #fragment }
+          local position = { byte = first - 1, col = #prefix, length = #fragment }
+          self.heading_positions[row + 1] = position
+          if sources then
+            -- The inline source map still includes the quote prefix stripped from the title.
+            local start = #heading_quote + position.byte
+            position.sources = sources:slice(start, start + position.length)
+            for _, run in ipairs(position.sources.runs) do
+              run.source_line = origin + source_lines[run.source_line] - source_lines[1]
+              if run.col < position.length then
+                self.preferred_source_rows[run.source_line] = self.preferred_source_rows[run.source_line] or row + 1
+              end
+            end
+          else
+            self.preferred_source_rows[origin] = self.preferred_source_rows[origin] or row + 1
+          end
           offset = first - 1 + #fragment
         end
       end
     end
+    -- Empty titles keep their outline row even when there is no text fragment.
+    self.preferred_source_rows[origin] = self.preferred_source_rows[origin] or lines_before_fn + 1
     if level <= 2 then
       local char = plain_heading and level == 1 and "═" or "─"
       local rule = indent

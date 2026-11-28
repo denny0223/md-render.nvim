@@ -154,6 +154,31 @@ local function table_sources(content)
   return rows
 end
 
+-- After this quote and list prefix, a tab advances three source columns.
+do
+  local source = {
+    "> 1. Item",
+    ">",
+    ">    \tWhere | Times",
+    ">    --- | ---",
+    ">    [Desk](#notes) | Night",
+    ">    Exit | Morning",
+    "",
+    "## notes",
+  }
+  local tab = build(source)
+  eq(table_sources(tab), { 3, 4, 5, 6 }, "a tab-indented header keeps every table source row")
+  contains(tab, 6, "Exit")
+  local link = assert(tab.link_metadata[1])
+  eq({ link.url, tab.source_line_map[link.line + 1] }, { "#notes", 5 }, "cell link belongs to the first body row")
+  source[3] = ">       Where | Times"
+  eq(build(source).lines, tab.lines, "equivalent spaces render the same table")
+  source[3] = ">    \t Where | Times"
+  local code = build(source)
+  eq(table_sources(code), {}, "four columns beyond the item start indented code")
+  contains(code, 3, "Where | Times")
+end
+
 local function separator_columns(content, src)
   local count = 0
   for _, cell in ipairs(vim.split(rows_at(content, src)[1], "│", { plain = true })) do

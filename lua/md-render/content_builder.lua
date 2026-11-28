@@ -2026,12 +2026,14 @@ local function strip_container_indent(lines)
     if not consumed[#sources] then return level end
   end
 
-  local function quoted_header(row, header, outer, owner, inner, in_paragraph, lazy)
+  local function quoted_header(row, header, header_column, owner, inner, in_paragraph, lazy)
     if in_paragraph and owner.table_rejected then return end
     owner.table_rejected = nil
     local delimiter = lines[row + 1]
     if owner.fence or owner.html or owner.comment or not delimiter or not delimiter:find("-", 1, true) then return end
-    local leaf = quoted_container_row(delimiter, outer, owner, inner)
+    local leaf = quoted_container_row(delimiter, owner.base, owner, inner)
+    -- A tab left after the container prefix still advances from its physical source column.
+    header = expand_leading_tabs(header, header_column)
     local parsed
     parsed, owner.table_rejected = table_header(header, leaf, in_paragraph, nil, lazy)
     return parsed
@@ -2164,7 +2166,7 @@ local function strip_container_indent(lines)
         if quote.base > 0 then indents[i] = string.rep(" ", quote.base) end
         local inner = quote.items[#quote.items] or 0
         local header = strip_container_prefix(content, matched_base, column)
-        local parsed_header = quoted_header(i, header, quote.base, quote, inner, true, true)
+        local parsed_header = quoted_header(i, header, column + matched_base, quote, inner, true, true)
         if parsed_header then
           collect_quoted_table(i, header, parsed_header, quote.base, quote, inner)
         else
@@ -2411,7 +2413,7 @@ local function strip_container_indent(lines)
     local missing_item = matched_base < item_column
     if quote.paragraph and not item_quote and quote_paragraph_line(content, column, missing_item, matched_base) then
       local header = strip_container_prefix(content, matched_base, column)
-      local parsed_header = quoted_header(i, header, base, quote, item_column, true, missing_item)
+      local parsed_header = quoted_header(i, header, column + matched_base, quote, item_column, true, missing_item)
       if parsed_header then
         collect_quoted_table(i, header, parsed_header, base, quote, item_column)
       else
@@ -2529,7 +2531,8 @@ local function strip_container_indent(lines)
       origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
     end
     local underline = in_paragraph and paragraph_underline(paragraph_leaf, quote.paragraph_reference, i - 1)
-    local parsed_header = not underline and quoted_header(i, paragraph_leaf, base, quote, table_base, in_paragraph)
+    local parsed_header = not underline
+      and quoted_header(i, paragraph_leaf, column + table_base, quote, table_base, in_paragraph)
     if parsed_header then
       if col then
         quote.child_base, quote.ancestor_prefix = col, ancestor_prefix .. string.rep(" ", col)

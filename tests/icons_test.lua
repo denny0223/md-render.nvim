@@ -1,5 +1,7 @@
 -- Run: nvim --headless -u NONE --noplugin -i NONE -l tests/icons_test.lua
 package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/init.lua;" .. package.path
+vim.opt.runtimepath:prepend(vim.fn.getcwd())
+vim.cmd "runtime plugin/md-render.lua"
 
 local icons = require "md-render.icons"
 local checked = 0
@@ -18,12 +20,161 @@ local function providers(devicons, mini)
   end
 end
 
-eq(icons.config().style, "nerd", "original icons remain the default")
-for _, style in ipairs { "auto", "ascii", "", false, 1 } do
+eq(icons.config().requested_style, "auto", "a fresh installation uses auto")
+eq(icons.config().style, "unicode", "an undeclared preference selects Unicode")
+for _, style in ipairs { "ascii", "", false, 1 } do
   eq(pcall(icons.setup, { style = style }), false, "invalid styles are rejected")
-  eq(icons.config().style, "nerd", "invalid configuration cannot change the style")
+  eq(icons.config().style, "unicode", "invalid configuration cannot change the style")
 end
 eq(pcall(icons.setup, "unicode"), false, "configuration must be a table")
+
+do
+  local lookups = 0
+  providers {
+    get_icon = function()
+      lookups = lookups + 1
+      return "󰄲", "ProviderIcon"
+    end,
+  }
+  local markdown = require "md-render.markdown"
+  eq(markdown.heading_slug "![[cover.png]]", "coverpng", "an embedded file keeps its semantic heading text")
+  eq(markdown.heading_slug '<img src="x.png" alt="Logo">', "logo", "an image heading uses its alt text")
+  eq(markdown.heading_slug '<video src="clip.mp4"></video>', "", "a video icon cannot enter an anchor")
+  eq(lookups, 0, "computing heading anchors never looks up a presentation icon")
+  eq(
+    pcall(icons.get_image_icon, "clip.mp4", "audio"),
+    false,
+    "rejecting an invalid kind leaves the first render pending"
+  )
+  eq(icons.inspect("clip.mp4", "video").icon, "🎬", "inspection previews the current Unicode provider policy")
+  icons.setup()
+  vim.g.have_nerd_font = true
+  eq(icons.inspect("cover.png", "image").icon, "󰄲", "inspection follows a late preference without fixing it")
+  eq(icons.config().pending, true, "reading configuration, inspection and empty setup keep auto pending")
+  local source = vim.api.nvim_get_current_buf()
+  vim.bo[source].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(source, 0, -1, false, { "> [!WARNING]+ 離線更新", "> 重新連線後重試。" })
+  vim.cmd "MdRender tab width=40"
+  local first_preview = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  eq(
+    first_preview:find("󰀪  離線更新 󰅀", 1, true) ~= nil,
+    true,
+    "the first preview honors a late Nerd Font preference"
+  )
+  vim.api.nvim_feedkeys("q", "xt", false)
+  eq(vim.api.nvim_get_current_buf(), source, "closing the first preview returns to the source")
+  vim.g.have_nerd_font = false
+  icons.setup {}
+  eq(icons.get_file_icon "cover.png", "󰄲", "redraws and empty setup keep the selected provider policy")
+end
+
+-- Reopening a cached task shows its icon without asking the checkbox getter again.
+-- A cached plain paragraph should still leave the preference open.
+for _, case in ipairs { { "Plain text", false }, { "- [-] Task", true } } do
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { case[1] })
+  vim.g.have_nerd_font = false
+  icons.setup { style = "auto" }
+  vim.cmd "MdRender toggle"
+  local cached = vim.api.nvim_get_current_buf()
+  vim.cmd "MdRender toggle"
+  icons.setup { style = "auto" }
+  vim.cmd "MdRender toggle"
+  eq(vim.api.nvim_get_current_buf(), cached, "toggle reopens the same cached document")
+  vim.g.have_nerd_font = true
+  eq(icons.config().style, case[2] and "unicode" or "nerd", "only a displayed icon fixes the cached style")
+  if case[2] then eq(vim.fn.getline(1):find("🟨", 1, true) ~= nil, true, "diagnostics agree with the cached task") end
+  vim.cmd "MdRender toggle"
+end
+
+do
+  local function open(lines)
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    vim.cmd "MdRender toggle"
+    return vim.api.nvim_get_current_buf()
+  end
+  local function first_word()
+    return vim.fn.getline(1):match "%S+"
+  end
+  local fence = { "```lua:init.lua", "return true", "```" }
+  providers()
+  vim.g.have_nerd_font = nil
+  icons.setup { style = "auto" }
+  open(fence)
+  eq(first_word(), "init.lua", "the built-in Lua filename header has no icon")
+  vim.cmd "MdRender toggle"
+  vim.g.have_nerd_font = true
+  local cached = open { "- [x] Task" }
+  eq(first_word(), "󰄲", "the first task honors a preference declared after an empty filename icon")
+  vim.cmd "MdRender toggle"
+
+  vim.g.have_nerd_font = false
+  icons.setup { style = "auto" }
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Plain text" })
+  vim.cmd.buffer(cached)
+  assert(
+    vim.wait(1000, function()
+      return first_word() == "Plain"
+    end),
+    "native :buffer must show the updated source"
+  )
+  eq(icons.config().pending, true, "the task removed from the source cannot select a style")
+  vim.cmd "MdRender toggle"
+
+  local provider_icon = "󰌛"
+  providers {
+    get_icon = function()
+      return provider_icon
+    end,
+  }
+  icons.setup { style = "auto" }
+  cached = open(fence)
+  eq(first_word(), "init.lua", "Unicode skips the provider's private glyph for this filename")
+  vim.cmd "MdRender toggle"
+  vim.g.have_nerd_font = true
+  vim.cmd "MdRender toggle"
+  eq(vim.api.nvim_get_current_buf(), cached, "the filename reuses the same preview")
+  eq(first_word(), provider_icon, "a cached empty filename icon picks up the late Nerd Font preference")
+  vim.cmd "MdRender toggle"
+  vim.g.have_nerd_font = false
+  icons.setup { style = "auto" }
+  vim.cmd "MdRender toggle"
+  eq(first_word(), "init.lua", "resampling removes the cached private glyph")
+  eq(icons.config().pending, true, "an empty replacement icon leaves the selection open")
+  vim.cmd "MdRender toggle"
+  providers()
+
+  local original_emoji = vim.o.emoji
+  icons.setup { style = "unicode" }
+  vim.o.emoji = false
+  cached = open { "> [!WARNING]- 標題", "> 內文" }
+  local noemoji_title = vim.fn.getline(1)
+  vim.cmd "MdRender toggle"
+  vim.o.emoji = true
+  vim.cmd "MdRender toggle"
+  eq(vim.api.nvim_get_current_buf(), cached, "changing emoji width reuses the same preview")
+  local reopened = vim.fn.getline(1)
+  vim.cmd "MdRender toggle"
+  vim.cmd "MdRender tab"
+  local fresh = vim.fn.getline(1)
+  eq(fresh ~= noemoji_title, true, "emoji changes the padding around the warning title")
+  eq(reopened, fresh, "the reopened warning title uses the same padding as a fresh preview")
+  vim.api.nvim_feedkeys("q", "xt", false)
+  vim.o.emoji = original_emoji
+end
+
+for _, preference in ipairs { true, 1, false, 0, 2, -1, "true", "1", "" } do
+  vim.g.have_nerd_font = preference
+  icons.setup { style = "auto" }
+  local nerd = preference == true or preference == 1
+  eq(icons.get_checkbox_icon "-", nerd and "󰡖" or "🟨", "only boolean true or numeric one enables Nerd Font")
+  vim.g.have_nerd_font = not nerd
+  eq(
+    icons.get_fold_icon(true),
+    nerd and "󰅂" or "▶️",
+    "the first rendered icon fixes the style across icon kinds"
+  )
+end
+vim.g.have_nerd_font = nil
 
 local file_icons = {
   cs = "󰌛",
@@ -90,12 +241,9 @@ for _, style in ipairs { "nerd", "unicode", "nerd" } do
     style == "nerd" and "󰋩" or "🖼️",
     "generic image fallback"
   )
-  eq(icons.get_image_icon("movie", "video"), style == "nerd" and "󰋩" or "🎬", "extensionless explicit video")
-  eq(
-    icons.get_image_icon("misleading.txt", "video"),
-    style == "nerd" and file_icons.txt or "🎬",
-    "explicit video kind retains legacy Nerd behavior and selects Unicode video"
-  )
+  local video_icon = style == "nerd" and "󰿎" or "🎬"
+  eq(icons.get_image_icon("movie", "video"), video_icon, "extensionless explicit video")
+  eq(icons.get_image_icon("misleading.txt", "video"), video_icon, "video role precedes a built-in file icon")
   eq(icons.get_image_icon "picture.svg", style == "nerd" and file_icons.svg or "🖼️", "SVG remains an image")
   eq(select("#", icons.get_file_icon "sample.txt"), 2, "file API retains exactly two return values")
   eq(select("#", icons.get_image_icon "missing.png"), 2, "media API retains exactly two return values")
@@ -142,7 +290,7 @@ for _, style in ipairs { "nerd", "unicode" } do
     "fallback retains the selected provider's own highlight"
   )
   eq(
-    { icons.get_image_icon("actual.png", "video") },
+    { icons.get_image_icon("misleading.txt", "video") },
     style == "nerd" and { "󰄱", "NerdHighlight" } or { "◆", "MiniHighlight" },
     "the selected provider remains ahead of the media-kind fallback"
   )
@@ -320,13 +468,16 @@ do
   end
   for _, source in ipairs {
     { '<video src="https://example.invalid/stream"></video>' },
-    { "| Media |", "|---|", '| <video src="https://example.invalid/clip.mp4"></video> |' },
+    { "| Media |", "|---|", '| <video src="https://example.invalid/clip.txt"></video> |' },
   } do
-    local builder = require("md-render.content_builder").ContentBuilder.new()
-    builder:render_document(source, { max_width = 60, indent = "", text_scale = false })
-    local content = builder:result()
-    eq(content.image_placements[1].video, true, "standalone and table captions retain the video occurrence")
-    eq(table.concat(content.lines, "\n"):find("🎬", 1, true) ~= nil, true, "both caption paths use the video icon")
+    for style, icon in pairs { nerd = "󰿎", unicode = "🎬" } do
+      icons.setup { style = style }
+      local builder = require("md-render.content_builder").ContentBuilder.new()
+      builder:render_document(source, { max_width = 60, indent = "", text_scale = false })
+      local content = builder:result()
+      eq(content.image_placements[1].video, true, "standalone and table captions retain the video occurrence")
+      eq(table.concat(content.lines, "\n"):find(icon, 1, true) ~= nil, true, "both caption paths use the video icon")
+    end
   end
 end
 

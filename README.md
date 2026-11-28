@@ -17,6 +17,8 @@ A Markdown rendering engine for Neovim. Transforms raw Markdown into richly high
 | Write with a live preview on the right | `:botright vert MdRender split` | Switch to the preview window, then run `:q` |
 | Read in a tab | `:MdRender tab` | Press `q` |
 
+If checkboxes or fold arrows are hard to distinguish, you can [change the icon style](#icon-fonts-and-unicode-fallback).
+
 The split keeps focus in the source window so you can keep editing; the preview updates without saving. In Normal mode, `<C-w>p` (Ctrl-w then p) selects the previous window; immediately after opening the split, that is the preview. The [keymap examples](#keymaps) include an optional `<leader>ms` shortcut.
 
 With Snacks and `magick` configured, press Enter on a loaded image in the preview to open its [image tab](#image-tab-keys) for zoom and pan.
@@ -154,13 +156,15 @@ add({
 
 ### Icon fonts and Unicode fallback
 
-The default `nerd` style preserves Nerd Font icons. To use standard Unicode icons, configure this before opening previews:
+The default icon style, `auto`, uses Nerd Font icons when `vim.g.have_nerd_font` is `true` or the number `1`. With any other value, including an unset preference, it uses standard Unicode icons.
+
+After upgrading, you may see emoji or fewer file-type icons. To keep the Nerd Font style, add this line to your configuration after md-render loads.
 
 ```lua
-require("md-render.icons").setup { style = "unicode" }
+require("md-render.icons").setup { style = "nerd" }
 ```
 
-Unicode icons may still appear in color. For monochrome Noto Emoji setup and font troubleshooting, see `:help md-render-icons` ([reference](doc/md-render.txt)). Use `style = "nerd"` to restore the default; close and reopen previews after changes.
+Use `style = "unicode"` to always use standard icons. You can try either style by running the line with `:lua` and reopening the preview. Run `:checkhealth md-render` to see how the style was chosen. For monochrome emoji and font troubleshooting, see `:help md-render-icons` ([reference](doc/md-render.txt)).
 
 ### Playback and Mermaid fallback
 

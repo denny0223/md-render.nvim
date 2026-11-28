@@ -56,15 +56,23 @@ assert(report:find("Mermaid npx fallback: false", 1, true), report)
 assert(report:find("install ImageMagick 7", 1, true), report)
 assert(report:find("install PlantUML 1.2020.11+", 1, true), report)
 assert(report:find("restart Neovim and reopen", 1, true), report)
-assert(report:find("Icon style: nerd", 1, true), report)
 assert(
-  report:find("Icon fonts are configured in the terminal", 1, true) and report:find("md-render-icons", 1, true),
+  report:find("info: Icon style: auto would select unicode (no enabled g:have_nerd_font preference)", 1, true),
   report
 )
+assert(report:find("terminal displaying Neovim", 1, true) and report:find(":help md-render-icons", 1, true), report)
 assert(provider_loads == 0, "health icon guidance must not require optional providers")
 assert(not report:find("error:", 1, true), report)
 local icons = require "md-render.icons"
 local original_emoji = vim.o.emoji
+vim.g.have_nerd_font = 1
+assert(icons.get_checkbox_icon " " == "󰄱", "health must leave the first render free to use a late preference")
+vim.g.have_nerd_font = nil
+messages = {}
+require("md-render.health").check()
+report = table.concat(messages, "\n")
+assert(report:find("info: Icon style: auto selected nerd (g:have_nerd_font enabled)", 1, true), report)
+assert(report:find('choose style = "unicode"', 1, true), report)
 for _, style in ipairs { "nerd", "unicode" } do
   icons.setup { style = style }
   for _, emoji in ipairs { true, false } do
@@ -72,7 +80,7 @@ for _, style in ipairs { "nerd", "unicode" } do
     messages = {}
     require("md-render.health").check()
     report = table.concat(messages, "\n")
-    assert(report:find("Icon style: " .. style, 1, true), report)
+    assert(report:find("Icon style: " .. style .. " (explicitly configured)", 1, true), report)
     local warned = report:find("warn: Unicode icons expect 'emoji'; use :set emoji and reopen previews", 1, true) ~= nil
     assert(warned == (style == "unicode" and not emoji), report)
     assert(vim.o.emoji == emoji, "health must not change the user's emoji setting")

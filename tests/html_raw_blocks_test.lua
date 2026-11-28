@@ -674,7 +674,7 @@ for _, entity in ipairs { { "&#10;", "\n" }, { "&#13;", "\r" }, { "&NewLine;", "
   eq(urls(image_marks), { image_target }, "actual image URL mark preserves the decoded target " .. spelling)
 
   local video_target = "/a" .. value .. "b.mp4"
-  local video_label = icons.pad_icon(icons.get_image_icon(video_target)) .. " a b.mp4"
+  local video_label = icons.pad_icon(icons.get_image_icon(video_target, "video")) .. " a b.mp4"
   local video, video_marks = build { "<div>", 'before <video src="/a' .. spelling .. 'b.mp4"></video>', "</div>" }
   eq(video.lines, { "before " .. video_label }, "video filename entity stays on one physical row " .. spelling)
   eq(video.source_line_map, { 2 }, "video entity display retains its physical source row " .. spelling)
@@ -836,7 +836,7 @@ do
   eq(c.source_line_map, { 2, 5 }, "multiline image attributes cannot shift or lose later raw rows")
   eq(targets(c), { { 2, icon .. "foo bar", "/x" } }, "multiline image retains exact displayed bytes and full target")
   eq(styled(c, "Italic"), {}, "raw text following multiline media stays literal")
-  local video_icon = icons.pad_icon(icons.get_image_icon "/multi\nline.mp4") .. " "
+  local video_icon = icons.pad_icon(icons.get_image_icon("/multi\nline.mp4", "video")) .. " "
   local video = build { "<div>", '<video src="/multi', 'line.mp4"></video>', "*raw*", "</div>" }
   eq(video.lines, { video_icon .. "multi line.mp4", "*raw*" }, "multiline video filename keeps one display row")
   eq(video.source_line_map, { 2, 4 }, "multiline video preserves later physical raw rows")

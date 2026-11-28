@@ -17,6 +17,8 @@ Neovim 用の Markdown レンダリングエンジンです。生の Markdown �
 | 右側でリアルタイムに確認しながら編集 | `:botright vert MdRender split` | プレビューウィンドウに移って `:q` |
 | タブで閲覧 | `:MdRender tab` | `q` |
 
+チェックボックスや折りたたみの矢印が見分けにくい場合は、[アイコンのスタイルを変更](#アイコンフォントと-unicode-フォールバック)できます。
+
 分割後もフォーカスはソースウィンドウに残るので、そのまま編集できます。保存しなくてもプレビューに反映されます。Normal モードの `<C-w>p`（Ctrl-w の後に p）は直前のウィンドウへ移動する操作で、分割直後はプレビューに移れます。[キーマップ例](#キーマップ)には任意で設定できる `<leader>ms` もあります。
 
 Snacks と `magick` の設定後は、プレビュー内の読み込み済みの画像上で Enter を押すと、ズーム・パンできる[画像タブ](#画像タブのキー)が開きます。
@@ -154,13 +156,15 @@ add({
 
 ### アイコンフォントと Unicode フォールバック
 
-既定の `nerd` スタイルは Nerd Font アイコンを維持します。標準 Unicode アイコンを使うには、プレビューを開く前に設定します：
+既定のアイコンスタイルは `auto` です。`vim.g.have_nerd_font` が `true` または数値の `1` のときは Nerd Font のアイコンを使います。未設定の場合やそれ以外の値では標準の Unicode アイコンを使います。
+
+アップデート後にアイコンが絵文字に変わったり、ファイルの種類ごとのアイコンが減ったりする場合があります。Nerd Font のスタイルを引き続き使うには、md-render の読み込み後に次の行を追加します。
 
 ```lua
-require("md-render.icons").setup { style = "unicode" }
+require("md-render.icons").setup { style = "nerd" }
 ```
 
-Unicode アイコンはカラー表示になる場合があります。単色 Noto Emoji の設定とフォントの確認は `:help md-render-icons`（[リファレンス](doc/md-render.jax)）を参照してください。`style = "nerd"` で既定に戻せます。変更後はプレビューを閉じて開き直してください。
+標準のアイコンに固定するには `style = "unicode"` を指定します。試すときは `:lua` で設定を実行し、同じプレビューを開き直してください。`:checkhealth md-render` でスタイルが選ばれた理由を確認できます。絵文字の単色表示やフォントの調べ方は `:help md-render-icons`（[リファレンス](doc/md-render.jax)）を参照してください。
 
 ### 自動再生と Mermaid のフォールバック
 

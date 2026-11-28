@@ -118,16 +118,27 @@ HTTP 404 in place. If you see only Failed or !, check :messages for details.
                                                         *md-render-icons*
 ICON FONTS AND FALLBACK
 
-The default "nerd" style uses Nerd Font icons supplied by the terminal's fonts;
-icon plugins do not install fonts. To select standard Unicode icons: >lua
+The default icon style is "auto". The first time md-render renders an icon,
+it reads g:have_nerd_font. Boolean true or the number 1 selects "nerd".
+All other values, including an unset preference, select "unicode".
 
-  require("md-render.icons").setup { style = "unicode" }
+To keep the Nerd Font style after upgrading, try this command and reopen
+the same preview. >vim
+
+  :lua require("md-render.icons").setup { style = "nerd" }
 <
-Use style = "nerd" to restore the default. Close and reopen previews after changes.
-Unicode uses Neovim's default 'emoji' setting; if disabled, use :set emoji.
-Task states use ⬜ / ✅ / ➖; ➖ means partial completion and has no box.
+Set style = "unicode" to always use standard icons. For a persistent choice,
+put the Lua call in the plugin's lazy.nvim config callback alongside any image
+backend setup. With vim.pack or mini.deps, call it after loading md-render.
+
+Auto keeps its choice across redraws. After changing g:have_nerd_font, call
+require("md-render.icons").setup { style = "auto" } and reopen the preview to
+apply the new preference. Unicode uses Neovim's default 'emoji' setting.
+If you have disabled it, use :set emoji and reopen the preview.
+Task states use ⬜ for pending, 🟨 for partly complete, and ✅ for complete.
 
 File/media icons prefer nvim-web-devicons, then mini.icons, then built-ins.
+Both built-in styles use a clapperboard for videos.
 Unicode skips private-use provider glyphs; other custom icons keep priority
 and their highlight groups.
 
@@ -137,21 +148,23 @@ https://github.com/googlefonts/noto-emoji#monochrome-font
 Then add to kitty.conf: >
 
   symbol_map U+2139,U+25B6,U+2697,U+26A0,U+26D4,U+2705,U+274C Noto Emoji
-  symbol_map U+2753,U+2757,U+2796,U+2B1C,U+1F3AC,U+1F41B Noto Emoji
-  symbol_map U+1F4A1,U+1F4AC,U+1F4C4,U+1F4CB,U+1F4DD,U+1F53D,U+1F5BC Noto Emoji
+  symbol_map U+2753,U+2757,U+2B1C,U+1F3AC,U+1F41B,U+1F4A1 Noto Emoji
+  symbol_map U+1F4AC,U+1F4C4,U+1F4CB,U+1F4DD,U+1F53D,U+1F5BC,U+1F7E8 Noto Emoji
 <
 Restart Kitty and reopen previews. This mapping also affects matching characters
 in authored text. Other terminals need their own symbol-font configuration;
 selecting Unicode alone can still produce colored emoji.
 
-If icons look wrong, run :checkhealth md-render. To inspect a file/media icon: >vim
+Run :checkhealth md-render to see which style is in use and why. To inspect
+the style and provider for a file or media icon, run this command. >vim
 
   :lua vim.print(require('md-render.icons').inspect('example.png', 'image'))
 <
-The kind is "file" (default), "image" or "video". Inspection uses normal provider
-resolution and may load optional plugins. Neovim reports codepoints and cell
-widths, not the actual terminal glyph. If the codepoints are correct, check the
-terminal font selection; Kitty can show it with kitty --debug-font-fallback.
+The kind is "file" (default), "image" or "video". Inspection may load optional
+icon providers. Before the first icon is rendered, both checks report the
+style that "auto" would currently select. The choice stays open until rendering.
+Neovim reports codepoints and cell widths. To see which font draws the glyph
+in Kitty, use kitty --debug-font-fallback.
 https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.symbol_map
 
 ==============================================================================

@@ -3,6 +3,7 @@ for _, case in ipairs {
   "paragraph",
   "layout inputs",
   "locale and icons",
+  "auto icon style",
   "tab width",
   "theme jump",
   "snapshot",
@@ -17,6 +18,10 @@ for _, case in ipairs {
   "API mark",
   "background mark",
 } do
+  local check_layout = case == "layout inputs"
+    or case == "locale and icons"
+    or case == "tab width"
+    or case == "auto icon style"
   local child = vim.fn.jobstart(
     { vim.v.progpath, "--embed", "--headless", "-n", "-u", "NONE", "--noplugin", "-i", "NONE" },
     { rpc = true }
@@ -30,7 +35,7 @@ for _, case in ipairs {
   local ok, err = pcall(function()
     lua(
       [=[
-      case = ...
+      local case, check_layout = ...
       vim.opt.rtp:prepend(vim.fn.getcwd())
       require("md-render.text_size").setup { enabled = false }
       vim.o.hidden, vim.o.swapfile = true, false
@@ -58,12 +63,15 @@ for _, case in ipairs {
           lines = {"# Prefix", "", body, "", "Start `aaa\tbbbb` end", "", "# Target"}
         elseif case == "theme jump" then
           lines[3] = string.rep("· ", 90)
+        elseif case == "auto icon style" then
+          lines = {"# Prefix", "", body, "", "See ![[probe.png]] here", "", "# Target", "", "- [x] 離線更新"}
         elseif case == "locale and icons" then
           lines = {"# Prefix", "", body, "", "# Élan", "", "[go](#Élan)", "", "See ![[probe.png]] here", "",
             "```lua:example.qri", "code", "```", "", "# Target"}
         end
         api.nvim_buf_set_lines(source, 0, -1, false, lines)
-        preview.toggle({autolinks=rules, max_width=case == "tab width" and 17 or nil})
+        local width = case == "tab width" and 17 or case == "auto icon style" and 22 or nil
+        preview.toggle({autolinks=rules, max_width=width})
         local session = assert(preview._toggle_sessions[source])
         local target = session.content.heading_anchors.target + 1
         api.nvim_win_set_cursor(0, {target, 0})
@@ -83,7 +91,7 @@ for _, case in ipairs {
       vim.keymap.set("i", "<F7>", "<Left>", {buffer=source})
       vim.keymap.set("i", "<F8>", "<Cmd>'" .. mark .. "<CR>", {buffer=source})
       vim.keymap.set("i", "<F9>", function() vim.cmd("'A") end, {buffer=source})
-      if case == "paragraph" or case == "layout inputs" or case == "tab width" or case == "locale and icons" then
+      if case == "paragraph" or check_layout then
         api.nvim_win_set_cursor(0, {3, 0})
       end
       renders = session
@@ -95,7 +103,7 @@ for _, case in ipairs {
       end
       vim.api.nvim_create_autocmd("TextChangedI", {buffer=source, callback=function()
         events = events + 1
-        if events == 3 and case ~= "paragraph" and case ~= "layout inputs" and case ~= "locale and icons" then
+        if events == 3 and case ~= "paragraph" and not check_layout then
           api.nvim_buf_call(other, function()
             api.nvim_buf_set_lines(other, 0, 0, false, {"# New", ""})
           end)
@@ -106,7 +114,8 @@ for _, case in ipairs {
         end
       end})
     ]=],
-      case
+      case,
+      check_layout
     )
     if case == "theme jump" then
       lua [[vim.o.ambiwidth="double"; vim.cmd.colorscheme("default")]]
@@ -117,7 +126,7 @@ for _, case in ipairs {
       assert(lua [[return vim.fn.getline("."):find("Target") ~= nil]], "BufEnter invalidated the native jump row")
       return
     end
-    if case == "layout inputs" or case == "tab width" or case == "locale and icons" then
+    if check_layout then
       local function edit(keys)
         local before = lua "return events"
         type_keys(keys)
@@ -136,6 +145,77 @@ for _, case in ipairs {
           local jump=vim.fn.getjumplist()[1][1]
           assert(jump.bufnr==renders.buf and jump.lnum==fresh.heading_anchors.target+1, "stale jump target")
         ]]
+      end
+      if case == "auto icon style" then
+        local function check_task(icon, phase)
+          local line = lua "return vim.fn.getbufline(renders.buf, renders:source_to_rendered(#renders.source_lines))[1]"
+          assert(line:find(icon .. " +離線更新$"), phase .. ": expected " .. icon .. " on task line: " .. line)
+        end
+        check_task("✅", "initial preview")
+        lua [[vim.g.have_nerd_font = true]]
+        edit "A."
+        check_task("✅", "preference changed after opening")
+        assert(lua "return builds" == 0, "changing the preference alone invalidated the hidden preview")
+
+        lua [[require("md-render.icons").setup { style = "auto" }]]
+        edit "a"
+        check_task("󰄲", "hidden paragraph edit after setup")
+        local after_resample = lua "return builds"
+        lua [[require("md-render.icons").setup { style = "nerd" }]]
+        edit "b"
+        lua [[require("md-render.icons").setup { style = "auto" }]]
+        edit "c"
+        assert(lua "return builds" == after_resample, "equivalent icon styles invalidated the hidden preview")
+
+        type_keys "<Esc>"
+        assert(vim.wait(2000, function()
+          return lua "return vim.fn.mode()" == "n"
+        end))
+        lua [[
+          vim.g.have_nerd_font = false
+          require("md-render.icons").setup { style = "auto" }
+          require("md-render.preview").toggle()
+          assert(vim.api.nvim_get_current_buf() == renders.buf)
+        ]]
+        check_task("✅", "reopen without editing")
+        -- The inline image gains a wrapped row in Unicode. Native jumps first choose the old target position.
+        for _, keys in ipairs { "<C-o>", "'A" } do
+          local old_target = lua [[
+            local row = renders.content.heading_anchors.target + 1
+            vim.api.nvim_win_set_cursor(0, {row, 0})
+            vim.cmd.clearjumps()
+            vim.cmd("normal! m'")
+            vim.cmd("normal! mA")
+            require("md-render.preview").toggle()
+            vim.api.nvim_win_set_cursor(0, {1, 0})
+            vim.g.have_nerd_font = not vim.g.have_nerd_font
+            require("md-render.icons").setup { style = "auto" }
+            return row
+          ]]
+          if keys == "'A" then
+            lua [[
+              vim.api.nvim_buf_set_lines(renders.source_bufnr, 2, 3, false, {"changed via API"})
+              vim.cmd("'A")
+            ]]
+          else
+            type_keys(keys)
+          end
+          assert(
+            vim.wait(2000, function()
+              return lua(
+                "return vim.api.nvim_get_current_buf() == renders.buf and renders.content.heading_anchors.target + 1 ~= ...",
+                old_target
+              )
+            end),
+            "native jump did not reopen and reflow the preview"
+          )
+          assert(lua [[return vim.fn.getline("."):find("Target") ~= nil]], "stale target after " .. keys)
+        end
+        lua [[
+          local row = renders:source_to_rendered(3)
+          assert(vim.fn.getbufline(renders.buf, row)[1]:find("changed via API", 1, true), "reflow lost the source edit")
+        ]]
+        return
       end
       edit "A."
       if case == "tab width" then return end

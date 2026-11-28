@@ -35,7 +35,7 @@ end
 
 test("checkbox states follow the selected style with stable display width", function()
   local icons = require "md-render.icons"
-  local original_style = icons.config().style
+  local original_style = icons.config().requested_style
   local original_ambiwidth = vim.o.ambiwidth
   for _, style in ipairs { "nerd", "unicode" } do
     icons.setup { style = style }
@@ -45,7 +45,7 @@ test("checkbox states follow the selected style with stable display width", func
         { " ", "󰄱", "⬜", "Comment" },
         { "x", "󰄲", "✅", "DiagnosticOk" },
         { "X", "󰄲", "✅", "DiagnosticOk" },
-        { "-", "󰡖", "➖", "DiagnosticWarn" },
+        { "-", "󰡖", "🟨", "DiagnosticWarn" },
       } do
         local text, highlights, marker = render("- [" .. case[1] .. "] task")
         assert_eq(vim.fn.strcharpart(marker, 0, 1), case[style == "nerd" and 2 or 3], "checkbox follows the style")

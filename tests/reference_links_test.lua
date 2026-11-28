@@ -8,7 +8,10 @@ local markdown = require "md-render.markdown"
 local inline = require "md-render.inline"
 local Builder = require("md-render.content_builder").ContentBuilder
 local display = require "md-render.display_utils"
+local icons = require "md-render.icons"
 local Links = require "md-render.links"
+local image_icon = icons.get_image_icon("a.png", "image")
+local video_icon = icons.get_image_icon("a.mp4", "video")
 require("md-render.image").supports_kitty = function()
   return false
 end
@@ -49,10 +52,13 @@ local function build(source, opts)
         eq(Links.at(buf, ns, link.line, col), expected, "adjacent byte is outside the link")
       end
       local highlighted = false
-      -- Media icons stay outside the destination color; the target starts after it.
+      -- The icon is clickable. Only its caption gets the destination color.
       local styled_start = link.col_start
-      for _, icon in ipairs { "📎 ", "󰋩 " } do
-        if row:sub(link.col_start + 1, link.col_start + #icon) == icon then styled_start = styled_start + #icon end
+      for _, icon in ipairs { "📎 ", image_icon .. " ", video_icon .. " " } do
+        if row:sub(link.col_start + 1, link.col_start + #icon) == icon then
+          styled_start = link.col_start + #icon
+          break
+        end
       end
       for _, hls in ipairs(content.highlights) do
         for _, hl in ipairs(hls.groups) do
@@ -170,14 +176,14 @@ end)
 
 test("HTML media replacement retains mixed UTF-8 link and style spans", function()
   for _, media in ipairs {
-    { "<img src='a.png' alt='image'>", "󰋩 image", "a.png" },
+    { "<img src='a.png' alt='image'>", image_icon .. " image", "a.png" },
     {
       "<img src='a.png' alt='圖像名稱長於原始標籤資料'>",
-      "󰋩 圖像名稱長於原始標籤資料",
+      image_icon .. " 圖像名稱長於原始標籤資料",
       "a.png",
     },
-    { "<video src='a.mp4'></video>", "󰋩 a.mp4", "a.mp4" },
-    { "<video><source src='a.mp4'></video>", "󰋩 a.mp4", "a.mp4" },
+    { "<video src='a.mp4'></video>", video_icon .. " a.mp4", "a.mp4" },
+    { "<video><source src='a.mp4'></video>", video_icon .. " a.mp4", "a.mp4" },
   } do
     for _, prefix in ipairs { "before ", "前方 " } do
       local content = build { prefix .. media[1] .. " [*標籤*](<two  spaces.md>) after [[note]]" }
@@ -187,7 +193,7 @@ test("HTML media replacement retains mixed UTF-8 link and style spans", function
         actual[link.url] =
           { content.lines[link.line + 1]:sub(link.col_start + 1, link.col_end), link.col_start, link.col_end }
       end
-      local label_col = #prefix + #media[2] + 1
+      local label_col = assert(content.lines[1]:find("標籤 after note", 1, true)) - 1
       eq(
         actual["two  spaces.md"],
         { "標籤", label_col, label_col + #"標籤" },
@@ -219,11 +225,12 @@ test("standalone embeds retain safe styled captions and reject competing standar
   end
   local ok, err = pcall(function()
     local path = vim.fn.getcwd() .. "/tests/fixtures/test_4x4.png"
+    local header = icons.pad_icon(icons.get_image_icon(path, "image")) .. " "
     for _, caption in ipairs { "caption", "`caption`", "<b>caption</b>", "<code>caption</code>", "<a>caption</a>" } do
       local content = build { "![[" .. path .. "|" .. caption .. "]]" }
       eq(#content.image_placements, 1, "target-safe caption retains the existing media placement")
       eq(content.image_placements[1].path, path, "caption styling cannot change the image destination")
-      eq(content.lines[1], "󰋩  " .. caption, "caption retains the existing literal media header display")
+      eq(content.lines[1], header .. caption, "caption retains the literal media header display")
       eq(content.link_metadata, {}, "safe media caption cannot create a competing Obsidian target")
       for _, owner in ipairs(content.source_line_map) do
         eq(owner, 1, "media rows retain their physical embed source")
@@ -990,9 +997,9 @@ end)
 test("supported HTML targets own wiki aliases while targetless styles remain", function()
   for _, case in ipairs {
     { '<a href="/html">alias</a>', "alias", "/html" },
-    { '<img src="/image" alt="alias">', "󰋩 alias", "/image" },
-    { '<video src="/movie.mp4"></video>', "󰋩 movie.mp4", "/movie.mp4" },
-    { '<video><source src="/movie.mp4"></video>', "󰋩 movie.mp4", "/movie.mp4" },
+    { '<img src="/image" alt="alias">', image_icon .. " alias", "/image" },
+    { '<video src="/movie.mp4"></video>', video_icon .. " movie.mp4", "/movie.mp4" },
+    { '<video><source src="/movie.mp4"></video>', video_icon .. " movie.mp4", "/movie.mp4" },
   } do
     local text, highlights, links = markdown.render("[[Page|" .. case[1] .. "]]")
     eq(text, "[[Page|" .. case[2] .. "]]", "standard HTML target retains literal wiki framing")
@@ -1003,7 +1010,7 @@ test("supported HTML targets own wiki aliases while targetless styles remain", f
       highlights = { { line = 0, groups = highlights } },
       link_metadata = { vim.tbl_extend("force", links[1], { line = 0 }) },
     })
-    local styled_start = #"[[Page|" + (case[3] == "/html" and 0 or #"󰋩 ")
+    local styled_start = #"[[Page|" + (case[2]:find(" ", 1, true) or 0)
     eq(
       vim.tbl_filter(function(hl)
         return hl.hl == "MdRenderLink"

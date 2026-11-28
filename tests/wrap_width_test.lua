@@ -115,7 +115,7 @@ end
 do
   local display = require "md-render.display_utils"
   local icons = require "md-render.icons"
-  local saved_icon_style = icons.config().style
+  local saved_icon_style = icons.config().requested_style
   local buf = vim.api.nvim_create_buf(false, true)
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",

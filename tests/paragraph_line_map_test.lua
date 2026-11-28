@@ -14,6 +14,7 @@ package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/in
 
 local ContentBuilder = require("md-render.content_builder").ContentBuilder
 local display = require "md-render.display_utils"
+local icons = require "md-render.icons"
 local Links = require "md-render.links"
 
 local pass_count = 0
@@ -166,6 +167,16 @@ local function link_spans(content)
     }
   end
   return found
+end
+
+local image_icon = icons.get_image_icon("image.png", "image")
+local video_icon = icons.get_image_icon("movie.mp4", "video")
+local function task_prefix(state)
+  return icons.pad_icon(icons.get_checkbox_icon(state)) .. " "
+end
+local unchecked, completed, partial = task_prefix " ", task_prefix "x", task_prefix "-"
+local function span(row, before, text, url)
+  return { row, #before, #before + #text, text, url }
 end
 
 -- Golden rows and byte spans are unchanged by source attribution. These
@@ -365,19 +376,19 @@ local boundary_cases = {
     "HTML image alt belongs to its attribute source",
     { '前 <img data-alt="甲乙丙丁"', 'alt="甲乙丙丁" src="/image.png"> 後' },
     12,
-    { "前 󰋩 甲乙丙", "丁後" },
+    { "前 " .. image_icon .. " 甲乙丙", "丁後" },
     { 1, 2 },
-    MdRenderLink = { { 0, 9, 18, "甲乙丙" }, { 1, 0, 3, "丁" } },
-    links = { { 0, 4, 18, "󰋩 甲乙丙", "/image.png" }, { 1, 0, 3, "丁", "/image.png" } },
+    MdRenderLink = { span(0, "前 " .. image_icon .. " ", "甲乙丙"), { 1, 0, 3, "丁" } },
+    links = { span(0, "前 ", image_icon .. " 甲乙丙", "/image.png"), { 1, 0, 3, "丁", "/image.png" } },
   },
   {
     "HTML image fallback basename belongs to its src source",
     { '前 <img data-src="/actual/image.png"', 'src="/actual/image.png"> 後' },
     12,
-    { "前 󰋩", "image.png 後" },
+    { "前 " .. image_icon, "image.png 後" },
     { 1, 2 },
     MdRenderLink = { { 1, 0, 9, "image.png" } },
-    links = { { 0, 4, 8, "󰋩", "/actual/image.png" }, { 1, 0, 9, "image.png", "/actual/image.png" } },
+    links = { span(0, "前 ", image_icon, "/actual/image.png"), { 1, 0, 9, "image.png", "/actual/image.png" } },
   },
   {
     "HTML video fallback basename belongs to its nested src source",
@@ -387,10 +398,10 @@ local boundary_cases = {
       'src="/real/movie.mp4"></video> 後',
     },
     12,
-    { "前 󰋩", "movie.mp4 後" },
+    { "前 " .. video_icon, "movie.mp4 後" },
     { 1, 3 },
     MdRenderLink = { { 1, 0, 9, "movie.mp4" } },
-    links = { { 0, 4, 8, "󰋩", "/real/movie.mp4" }, { 1, 0, 9, "movie.mp4", "/real/movie.mp4" } },
+    links = { span(0, "前 ", video_icon, "/real/movie.mp4"), { 1, 0, 9, "movie.mp4", "/real/movie.mp4" } },
   },
   {
     "source base survives lazy quote, hard break and wrapping",
@@ -407,28 +418,28 @@ local boundary_cases = {
     "empty checkbox source consumes LF before visible content",
     { "- [ ]", "  甲乙丙丁", "  戊己庚辛" },
     10,
-    { "󰄱  甲乙丙", "   丁戊己", "   庚辛" },
+    { unchecked .. "甲乙丙", "   丁戊己", "   庚辛" },
     { 2, 2, 3 },
     marker_hl = "Comment",
-    Comment = { { 0, 0, 6, "󰄱  " } },
+    Comment = { span(0, "", unchecked) },
   },
   {
     "completed checkbox source consumes LF before visible content",
     { "- [x]", "  甲乙丙丁", "  戊己庚辛" },
     10,
-    { "󰄲  甲乙丙", "   丁戊己", "   庚辛" },
+    { completed .. "甲乙丙", "   丁戊己", "   庚辛" },
     { 2, 2, 3 },
     marker_hl = "DiagnosticOk",
-    DiagnosticOk = { { 0, 0, 6, "󰄲  " } },
+    DiagnosticOk = { span(0, "", completed) },
   },
   {
     "hyphen checkbox source consumes LF before visible content",
     { "- [-]", "  甲乙丙丁", "  戊己庚辛" },
     10,
-    { "󰡖  甲乙丙", "   丁戊己", "   庚辛" },
+    { partial .. "甲乙丙", "   丁戊己", "   庚辛" },
     { 2, 2, 3 },
     marker_hl = "DiagnosticWarn",
-    DiagnosticWarn = { { 0, 0, 6, "󰡖  " } },
+    DiagnosticWarn = { span(0, "", partial) },
   },
   {
     "paragraph source gaps are relative to its original first row",
@@ -490,14 +501,15 @@ for _, case in ipairs(boundary_cases) do
   local buf = vim.api.nvim_create_buf(false, true)
   local ok, err = pcall(function()
     display.apply_content_to_buffer(buf, ns, content)
-    assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), case[4], case[1] .. ": real buffer rows")
+    local buffer_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert_eq(buffer_lines, case[4], case[1] .. ": real buffer rows")
     local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
     for _, group in ipairs(groups) do
       local applied = {}
       for _, mark in ipairs(marks) do
         local _, row, col, details = unpack(mark)
         if details.hl_group == group and not details.url then
-          applied[#applied + 1] = { row, col, details.end_col, case[4][row + 1]:sub(col + 1, details.end_col) }
+          applied[#applied + 1] = { row, col, details.end_col, buffer_lines[row + 1]:sub(col + 1, details.end_col) }
         end
       end
       assert_eq(applied, case[group] or {}, case[1] .. ": real buffer " .. group .. " byte spans")

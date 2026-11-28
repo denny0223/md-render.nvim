@@ -1616,6 +1616,19 @@ local function install_scroll_sync(session)
     return (vim.uv.now() - written[3]) < ECHO_SETTLE_MS
   end
 
+  --- Screen rows the lines `first` .. `last` take up in `win`, including wraps and folds.
+  local function rows_between(win, first, last, opts)
+    if last < first then return 0 end
+    opts = opts or {}
+    opts.start_row, opts.end_row = first - 1, last - 1
+    return vim.api.nvim_win_text_height(win, opts).all
+  end
+
+  local function fits(win, first, last, height, start_vcol, end_vcol)
+    local opts = { max_height = height + 1, start_vcol = start_vcol, end_vcol = end_vcol }
+    return first <= last and rows_between(win, first, last, opts) <= height
+  end
+
   --- Apply a per-window scroll + cursor under the sync lock.
   ---
   --- For interior scrolls a single `winrestview` writes both topline
@@ -1660,7 +1673,8 @@ local function install_scroll_sync(session)
             if matches then
               cursor, cursor_col = current, keep_col or 0
             end
-            local action = compute_action(w, cursor)
+            local vcol = cursor_col == 0 and 1 or vim.fn.virtcol({ cursor, cursor_col + 1 }, false, w)
+            local action = compute_action(w, cursor, vcol)
 
             -- Hysteresis on the scroll, for the same reason as on the cursor.
             --
@@ -1677,11 +1691,12 @@ local function install_scroll_sync(session)
             -- which is what an unsynced window would have done anyway. Drift
             -- cannot accumulate: every action is computed from the current
             -- view rather than from the last one, so the two sides stay within
-            -- the tolerance of each other and anything larger is still
-            -- corrected.
+            -- the tolerance of each other. Even a one-row shift matters
+            -- when the cursor would sit outside the text area.
             local settled = type(action) == "number"
               and before_view
               and math.abs(action - before_view[1]) <= TOPLINE_HYSTERESIS
+              and (action == before_view[1] or fits(w, before_view[1], cursor, vim.fn.winheight(w), nil, vcol))
 
             vim.api.nvim_win_call(w, function()
               if action == "top" then
@@ -1715,14 +1730,6 @@ local function install_scroll_sync(session)
     end)
   end
 
-  --- Screen rows the lines `first` .. `last` take up in `win`, counting
-  --- 'wrap', folds and virtual lines the way the window draws them.
-  ---@return integer
-  local function rows_between(win, first, last)
-    if last < first then return 0 end
-    return vim.api.nvim_win_text_height(win, { start_row = first - 1, end_row = last - 1 }).all
-  end
-
   --- The topline that puts the first row of `line` `rows` screen rows below
   --- the top of `win`, or as close above that as whole lines allow. Walks up
   --- from `line` adding the height of each line, so a line that wraps over
@@ -1753,17 +1760,18 @@ local function install_scroll_sync(session)
   ---@param w integer destination window
   ---@param dest_lines integer line count of the destination buffer
   ---@param cursor integer destination cursor line
+  ---@param vcol integer 1-based virtual column of the destination cursor
   ---@param frac number how far down the originating window its cursor is, 0 <= frac < 1
-  local function pick_action(w, dest_lines, cursor, frac, src_top_at_edge, src_bot_at_edge)
-    local dest_height = vim.api.nvim_win_get_height(w)
+  local function pick_action(w, dest_lines, cursor, vcol, frac, src_top_at_edge, src_bot_at_edge)
+    local dest_height = math.max(1, vim.fn.winheight(w))
     -- Edge snap only when the mapped cursor still fits in the window
     -- from that edge. Otherwise the snap pins topline=1 / botline=last
     -- but the cursor (and shadow) sit beyond the visible rows — common
     -- when the source is short but the render is much taller (images,
     -- tables, wrap). Fall through to the cursor-anchored interior path
     -- in that case.
-    if src_top_at_edge and cursor <= dest_height then return "top" end
-    if src_bot_at_edge and cursor >= dest_lines - dest_height + 1 then return "bot" end
+    if src_top_at_edge and fits(w, 1, cursor, dest_height, nil, vcol) then return "top" end
+    if src_bot_at_edge and fits(w, cursor, dest_lines, dest_height, vcol - 1) then return "bot" end
 
     local rows = math.floor(frac * dest_height + 0.5)
     rows = math.max(0, math.min(rows, dest_height - 1))
@@ -1790,8 +1798,9 @@ local function install_scroll_sync(session)
     return vim.api.nvim_win_call(win, function()
       local top = vim.fn.line "w0"
       local cursor, col = unpack(vim.api.nvim_win_get_cursor(win))
-      local above = rows_between(win, top, cursor - 1)
-      local frac = above / math.max(1, vim.api.nvim_win_get_height(win))
+      local height = math.max(1, vim.fn.winheight(win))
+      local above = rows_between(win, top, cursor - 1, { max_height = height })
+      local frac = above / height
       return { top, vim.fn.line "w$", cursor, math.min(math.max(frac, 0), 0.999), col }
     end)
   end
@@ -1840,8 +1849,8 @@ local function install_scroll_sync(session)
       return math.floor(back + 0.5) == source_cursor_line, linked and col
     end
 
-    fan_out(render_wins, source_win, function(w, cursor)
-      return pick_action(w, render_lines, cursor, frac, src_top_at_edge, src_bot_at_edge)
+    fan_out(render_wins, source_win, function(w, cursor, vcol)
+      return pick_action(w, render_lines, cursor, vcol, frac, src_top_at_edge, src_bot_at_edge)
     end, target_cursor, in_sync)
   end
 
@@ -1875,8 +1884,8 @@ local function install_scroll_sync(session)
       return math.floor(fwd + 0.5) == render_cursor_line
     end
 
-    fan_out(source_wins, render_win, function(w, cursor)
-      return pick_action(w, source_lines, cursor, frac, src_top_at_edge, src_bot_at_edge)
+    fan_out(source_wins, render_win, function(w, cursor, vcol)
+      return pick_action(w, source_lines, cursor, vcol, frac, src_top_at_edge, src_bot_at_edge)
     end, target_cursor, in_sync)
   end
 

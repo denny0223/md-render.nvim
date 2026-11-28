@@ -140,8 +140,61 @@ local ok, err = pcall(function()
     assert(vim.api.nvim_buf_get_changedtick(source_buf) == source_tick, "source text changed")
   ]]
 end)
+local split_ok, split_err = pcall(function()
+  vim.rpcrequest(child, "nvim_ui_try_resize", 82, 14)
+  child_lua [[
+    vim.cmd("enew!")
+    vim.o.laststatus, vim.o.scrolloff, vim.wo.winbar = 0, 0, ""
+    vim.bo.filetype = "markdown"
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+      "Intro.", "", "Extract", "", "Paragraph " .. string.rep("blue train ", 21), "", "Meadow", "", "End.",
+    })
+    vim.api.nvim_win_set_cursor(0, {7, 0})
+    local editor = vim.api.nvim_get_current_win()
+    require("md-render.preview").split { mods = { vertical = true, split = "botright" } }
+    local reader = vim.fn.win_getid(vim.fn.winnr("#"))
+    local function visible()
+      vim.cmd("redraw!")
+      local row = vim.api.nvim_win_get_cursor(reader)[1]
+      assert(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(reader), row-1, row, false)[1] == "Meadow")
+      assert(row == vim.fn.winheight(reader) + 1, "fixture must reach the row occupied by the winbar")
+      local pos = vim.fn.screenpos(reader, row, 1)
+      assert(pos.row > 0 and vim.fn.screenstring(pos.row, pos.col) == "M", "mapped cursor is off screen")
+    end
+    visible()
+    assert(vim.api.nvim_get_current_win() == editor, "opening the split moved focus")
+    local session = require("md-render.preview")._sessions[vim.api.nvim_win_get_buf(reader)]
+    for _, row in ipairs { 1, 7 } do
+      vim.api.nvim_win_set_cursor(editor, {row, 0})
+      session._sync_from_source(editor)
+    end
+    visible()
+
+    vim.api.nvim_win_close(reader, true)
+    vim.cmd("enew!")
+    vim.bo.filetype, vim.wo.wrap = "markdown", true
+    local lines = {}
+    for i = 1, 14 do vim.list_extend(lines, { "File " .. i, "" }) end
+    vim.list_extend(lines, { "Meadow", "", "[Paper](https://example.invalid/" .. string.rep("a", 590) .. ")", "", "End." })
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    require("md-render.preview").split { mods = { vertical = true, split = "botright" } }
+    reader = vim.fn.win_getid(vim.fn.winnr("#"))
+    vim.api.nvim_set_current_win(reader)
+    vim.cmd("normal! Gzb")
+    assert(vim.fn.search("^Meadow$", "bW") > 0)
+    vim.cmd("redraw!")
+    assert(vim.fn.line("w0") > 1 and vim.fn.line("w$") == vim.fn.line("$"), "preview must be at the bottom")
+    vim.api.nvim_exec_autocmds("CursorMoved", {buffer = vim.api.nvim_get_current_buf()})
+    vim.cmd("redraw!")
+    local source_row = vim.api.nvim_win_get_cursor(editor)[1]
+    assert(source_row == 29)
+    local pos = vim.fn.screenpos(editor, source_row, 1)
+    assert(pos.row > 0 and vim.fn.screenstring(pos.row, pos.col) == "M", "wrapped source tail hid the cursor")
+  ]]
+end)
 vim.fn.jobstop(child)
 assert_eq(ok, true, "wrapped paragraphs stay visible: " .. tostring(err))
+assert_eq(split_ok, true, "the mapped cursor stays visible at split edges: " .. tostring(split_err))
 
 print(string.format("\n%d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

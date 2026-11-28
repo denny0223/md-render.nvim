@@ -1596,12 +1596,11 @@ local function install_scroll_sync(session)
     if not written then return false end
     local view = view_of(win)
     if not view then return false end
-    -- Crossing a link on the same preview row can move the source cursor.
-    if view[3] ~= written[4] then
+    -- After moving off the written row or link, coming back is a new motion.
+    if view[2] ~= written[2] or view[3] ~= written[4] then
       session._synced_views[win] = nil
       return false
     end
-    if view[2] ~= written[2] then return false end
     if view[1] == written[1] then return true end
     return (vim.uv.now() - written[3]) < ECHO_SETTLE_MS
   end
@@ -1795,6 +1794,10 @@ local function install_scroll_sync(session)
     if not (content.html_table_owners and content.html_table_owners[owner]) then return owner end
   end
 
+  local function cursor_owner(row, col)
+    return link_source_at(session.content, row, col) or pipe_table_owner(row)
+  end
+
   local function sync_from_source(source_win)
     if not vim.api.nvim_win_is_valid(source_win) then return end
     if vim.api.nvim_win_get_buf(source_win) ~= session.source_bufnr then return end
@@ -1838,7 +1841,7 @@ local function install_scroll_sync(session)
     local src_bot_at_edge = render_botline >= render_lines
 
     local source_lines = vim.api.nvim_buf_line_count(session.source_bufnr)
-    local owner = link_source_at(session.content, render_cursor_line, rv[5]) or pipe_table_owner(render_cursor_line)
+    local owner = cursor_owner(render_cursor_line, rv[5])
     local target_cursor = math.min(math.max(owner or session:rendered_to_source_f(render_cursor_line), 1), source_lines)
 
     -- The direction that used to trap the cursor. Every source line of a
@@ -1890,8 +1893,9 @@ local function install_scroll_sync(session)
     group = augroup,
     buffer = session.buf,
     callback = function()
-      if session._syncing then return end
       local win = vim.api.nvim_get_current_win()
+      -- A second user motion can select another physical line before the lock expires.
+      if session._syncing and not cursor_owner(unpack(vim.api.nvim_win_get_cursor(win))) then return end
       if is_echo(win) then return end
       sync_from_render(win)
     end,
@@ -1903,10 +1907,7 @@ local function install_scroll_sync(session)
     callback = function(ev)
       local win = tonumber(ev.match)
       if win ~= vim.api.nvim_get_current_win() or vim.api.nvim_get_current_buf() ~= session.buf then return end
-      local row, col = unpack(vim.api.nvim_win_get_cursor(win))
-      if (link_source_at(session.content, row, col) or pipe_table_owner(row)) and not is_echo(win) then
-        sync_from_render(win)
-      end
+      if cursor_owner(unpack(vim.api.nvim_win_get_cursor(win))) and not is_echo(win) then sync_from_render(win) end
     end,
   })
 

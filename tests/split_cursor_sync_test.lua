@@ -667,5 +667,49 @@ test("a joined link keeps each label byte on its physical source line in a split
   cleanup(source)
 end)
 
+test("rapid render motions keep the last physical source line while echoes preserve editor columns", function()
+  local source, source_win, render_win, session = open_split {
+    "| Radio | Item |",
+    "| --- | --- |",
+    "| North | A |",
+    "| South | B |",
+    "",
+    "Read [first](#end)",
+    "or [second](#end).",
+    "",
+    "# End",
+  }
+  local function read(word)
+    assert(vim.fn.search(word, "cw") > 0, word)
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = session.buf })
+    return vim.api.nvim_win_get_cursor(source_win)[1]
+  end
+
+  vim.api.nvim_set_current_win(source_win)
+  vim.api.nvim_win_set_cursor(source_win, { 3, 4 })
+  clear_sync_locks()
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = source })
+  assert_true(session._syncing, "source sync still holds its lock")
+  vim.api.nvim_set_current_win(render_win)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = session.buf })
+  assert_eq(vim.api.nvim_win_get_cursor(source_win), { 3, 4 }, "the renderer's own write preserves the editor column")
+
+  assert_eq(read "South", 4, "a new table record inside the lock moves the source")
+  assert_eq(read "North", 3, "returning to a previously written record is another reader motion")
+  assert_eq(read "first", 6, "the first label on a joined row owns its source")
+  assert_eq(read "second", 7, "moving to the next label on the same row keeps the final source")
+  vim.api.nvim_set_current_win(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 7, "returning to the editor starts on that final label")
+  vim.api.nvim_win_set_cursor(source_win, { 9, 2 })
+  assert(
+    vim.wait(250, function()
+      return not session._syncing
+    end),
+    "split sync unlocks"
+  )
+  assert_eq(vim.api.nvim_win_get_cursor(source_win), { 9, 2 }, "the unlock preserves the user's new editor position")
+  cleanup(source, render_win)
+end)
+
 print(string.format("split_cursor_sync_test: %d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

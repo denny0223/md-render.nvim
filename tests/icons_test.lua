@@ -82,7 +82,7 @@ for _, case in ipairs { { "Plain text", false }, { "- [-] Task", true } } do
   eq(vim.api.nvim_get_current_buf(), cached, "toggle reopens the same cached document")
   vim.g.have_nerd_font = true
   eq(icons.config().style, case[2] and "unicode" or "nerd", "only a displayed icon fixes the cached style")
-  if case[2] then eq(vim.fn.getline(1):find("➖", 1, true) ~= nil, true, "diagnostics agree with the cached task") end
+  if case[2] then eq(vim.fn.getline(1):find("🟨", 1, true) ~= nil, true, "diagnostics agree with the cached task") end
   vim.cmd "MdRender toggle"
 end
 
@@ -166,7 +166,7 @@ for _, preference in ipairs { true, 1, false, 0, 2, -1, "true", "1", "" } do
   vim.g.have_nerd_font = preference
   icons.setup { style = "auto" }
   local nerd = preference == true or preference == 1
-  eq(icons.get_checkbox_icon "-", nerd and "󰡖" or "➖", "only boolean true or numeric one enables Nerd Font")
+  eq(icons.get_checkbox_icon "-", nerd and "󰡖" or "🟨", "only boolean true or numeric one enables Nerd Font")
   vim.g.have_nerd_font = not nerd
   eq(
     icons.get_fold_icon(true),
@@ -241,12 +241,9 @@ for _, style in ipairs { "nerd", "unicode", "nerd" } do
     style == "nerd" and "󰋩" or "🖼️",
     "generic image fallback"
   )
-  eq(icons.get_image_icon("movie", "video"), style == "nerd" and "󰋩" or "🎬", "extensionless explicit video")
-  eq(
-    icons.get_image_icon("misleading.txt", "video"),
-    style == "nerd" and file_icons.txt or "🎬",
-    "explicit video kind retains legacy Nerd behavior and selects Unicode video"
-  )
+  local video_icon = style == "nerd" and "󰿎" or "🎬"
+  eq(icons.get_image_icon("movie", "video"), video_icon, "extensionless explicit video")
+  eq(icons.get_image_icon("misleading.txt", "video"), video_icon, "video role precedes a built-in file icon")
   eq(icons.get_image_icon "picture.svg", style == "nerd" and file_icons.svg or "🖼️", "SVG remains an image")
   eq(select("#", icons.get_file_icon "sample.txt"), 2, "file API retains exactly two return values")
   eq(select("#", icons.get_image_icon "missing.png"), 2, "media API retains exactly two return values")
@@ -293,7 +290,7 @@ for _, style in ipairs { "nerd", "unicode" } do
     "fallback retains the selected provider's own highlight"
   )
   eq(
-    { icons.get_image_icon("actual.png", "video") },
+    { icons.get_image_icon("misleading.txt", "video") },
     style == "nerd" and { "󰄱", "NerdHighlight" } or { "◆", "MiniHighlight" },
     "the selected provider remains ahead of the media-kind fallback"
   )
@@ -471,13 +468,16 @@ do
   end
   for _, source in ipairs {
     { '<video src="https://example.invalid/stream"></video>' },
-    { "| Media |", "|---|", '| <video src="https://example.invalid/clip.mp4"></video> |' },
+    { "| Media |", "|---|", '| <video src="https://example.invalid/clip.txt"></video> |' },
   } do
-    local builder = require("md-render.content_builder").ContentBuilder.new()
-    builder:render_document(source, { max_width = 60, indent = "", text_scale = false })
-    local content = builder:result()
-    eq(content.image_placements[1].video, true, "standalone and table captions retain the video occurrence")
-    eq(table.concat(content.lines, "\n"):find("🎬", 1, true) ~= nil, true, "both caption paths use the video icon")
+    for style, icon in pairs { nerd = "󰿎", unicode = "🎬" } do
+      icons.setup { style = style }
+      local builder = require("md-render.content_builder").ContentBuilder.new()
+      builder:render_document(source, { max_width = 60, indent = "", text_scale = false })
+      local content = builder:result()
+      eq(content.image_placements[1].video, true, "standalone and table captions retain the video occurrence")
+      eq(table.concat(content.lines, "\n"):find(icon, 1, true) ~= nil, true, "both caption paths use the video icon")
+    end
   end
 end
 

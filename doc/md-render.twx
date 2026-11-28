@@ -122,9 +122,10 @@ lazy.nvim 載入 md-render 的 config 回呼中，和既有的圖片後端設定
 重新繪製預覽時會沿用已選定的樣式。修改 g:have_nerd_font 後，可再呼叫
 require("md-render.icons").setup { style = "auto" }，並重開預覽以套用新偏好。
 Unicode 配合 Neovim 預設的 'emoji' 設定。若已停用，請用 :set emoji 並重開預覽。
-Checkbox 三態為 ⬜／✅／➖；➖ 表示部分完成，沒有方框。
+工作清單以 ⬜ 表示待辦、🟨 表示部分完成、✅ 表示已完成。
 
 檔案與媒體圖示依序採用 nvim-web-devicons、mini.icons、內建圖示。
+兩種內建樣式都以場記板表示影片。
 Unicode 略過第三方私用碼位圖示；其他自訂圖示仍有優先權並保留醒目提示群組。
 
 Kitty 單色 Unicode 設定：在終端機所在主機安裝 Noto Emoji，
@@ -133,8 +134,8 @@ https://github.com/googlefonts/noto-emoji#monochrome-font
 在 kitty.conf 加入： >
 
   symbol_map U+2139,U+25B6,U+2697,U+26A0,U+26D4,U+2705,U+274C Noto Emoji
-  symbol_map U+2753,U+2757,U+2796,U+2B1C,U+1F3AC,U+1F41B Noto Emoji
-  symbol_map U+1F4A1,U+1F4AC,U+1F4C4,U+1F4CB,U+1F4DD,U+1F53D,U+1F5BC Noto Emoji
+  symbol_map U+2753,U+2757,U+2B1C,U+1F3AC,U+1F41B,U+1F4A1 Noto Emoji
+  symbol_map U+1F4AC,U+1F4C4,U+1F4CB,U+1F4DD,U+1F53D,U+1F5BC,U+1F7E8 Noto Emoji
 <
 重新啟動 Kitty 並重開預覽。字型對應也會影響作者正文中的相同字元。
 其他終端需使用各自的符號字型設定；只選用 Unicode 仍可能顯示彩色 emoji。

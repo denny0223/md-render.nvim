@@ -100,17 +100,16 @@ local file_name_icons = {
   [".env"] = "",
 }
 
---- Default image icon (Nerd Font)
-local DEFAULT_IMAGE_ICON = "󰋩"
-
 -- Emoji presentation uses two-cell slots with Neovim's default 'emoji' option.
 -- A monochrome symbol font can supply the glyphs; the terminal selects fonts.
-local UNICODE_IMAGE_ICON = "🖼️"
-local UNICODE_VIDEO_ICON = "🎬"
+local MEDIA_ICONS = {
+  nerd = { image = "󰋩", video = "󰿎" },
+  unicode = { image = "🖼️", video = "🎬" },
+}
 local UNICODE_FILE_ICON = "📄"
 local CHECKBOX_ICONS = {
   nerd = { [" "] = "󰄱", x = "󰄲", X = "󰄲", ["-"] = "󰡖" },
-  unicode = { [" "] = "⬜", x = "✅", X = "✅", ["-"] = "➖" },
+  unicode = { [" "] = "⬜", x = "✅", X = "✅", ["-"] = "🟨" },
 }
 local UNICODE_CALLOUT_ICONS = {
   NOTE = "ℹ️",
@@ -235,7 +234,9 @@ local function lookup_file(filename, style, providers)
     ext = ext:lower()
     local icon = file_ext_icons[ext]
     if icon then
-      if style == "unicode" and icon ~= "" then icon = ext == "svg" and UNICODE_IMAGE_ICON or UNICODE_FILE_ICON end
+      if style == "unicode" and icon ~= "" then
+        icon = ext == "svg" and MEDIA_ICONS.unicode.image or UNICODE_FILE_ICON
+      end
       return icon, nil, "builtin"
     end
   end
@@ -268,7 +269,7 @@ function M.file_icons_changed(used)
   local providers, style = {}, current_style()
   for name, previous in pairs(used) do
     local icon, hl, source = lookup_file(name, style, providers)
-    -- Unicode media treats built-in icons differently from provider icons.
+    -- Media fallbacks distinguish built-in file icons from provider icons.
     if icon ~= previous.icon or hl ~= previous.hl or source ~= previous.source then return true end
   end
   return false
@@ -280,10 +281,9 @@ local function resolve_media(path, kind, style)
   local base = clean:match "([^/]+)$" or clean
   if base ~= "" then
     local icon, hl, source = resolve_file(base, style)
-    if icon ~= "" and (style == "nerd" or source ~= "builtin") then return icon, hl, source end
+    if icon ~= "" and (source ~= "builtin" or (style == "nerd" and kind ~= "video")) then return icon, hl, source end
   end
-  if style == "unicode" then return kind == "video" and UNICODE_VIDEO_ICON or UNICODE_IMAGE_ICON, nil, "generic" end
-  return DEFAULT_IMAGE_ICON, nil, "generic"
+  return MEDIA_ICONS[style][kind or "image"], nil, "generic"
 end
 
 --- Get a file icon, preserving provider priority and colors.

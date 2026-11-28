@@ -1990,7 +1990,8 @@ local function strip_container_indent(lines)
     local origin = origins[item.row]
     origin.list_prefixes = origin.list_prefixes or {}
     origin.list_prefixes[#origin.list_prefixes + 1] = item.prefix
-    list_bases[item.row], origin.list_content = nil, nil
+    -- References still need the original item content after its marker moves to a separate row.
+    list_bases[item.row] = nil
     if quoted then
       result[item.row] = string.rep("> ", #origin.quote_columns) .. string.rep(" ", item.column) .. item.content
       for row = item.row, last do

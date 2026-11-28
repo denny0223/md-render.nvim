@@ -215,6 +215,47 @@ test("an accepted Setext underline cannot supply a multiline reference destinati
   end
 end)
 
+test("item Setext headings accept reference definitions only at the paragraph start", function()
+  local preview = require "md-render.preview"
+  for _, prefix in ipairs {
+    { "> 10. ", ">     " },
+    { "> - - ", ">     " },
+    { "- > 10) ", "  >     " },
+    { "> 1. ", ">    " },
+    { "10. ", "    " },
+  } do
+    for _, definition_first in ipairs { false, true } do
+      local title, definition = "Approved", "[r]: #draft"
+      local source = {
+        prefix[1] .. (definition_first and definition or title),
+        prefix[2] .. (definition_first and title or definition),
+        prefix[2] .. "---",
+      }
+      vim.list_extend(source, { "", "[Release][r]", "", "[r]: #signed", "", "# Signed", "", "# Draft" })
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, source)
+      vim.bo[buf].filetype = "markdown"
+      vim.api.nvim_set_current_buf(buf)
+      preview.toggle { text_scale = false }
+      local s = assert(preview._toggle_sessions[buf])
+      local ok, err = pcall(function()
+        local heading = headings(s.content)[1]
+        eq(heading[1]:match "(#+ .*)$", definition_first and "## Approved" or "## Approved r: #draft", "heading text")
+        eq(heading[2], definition_first and 2 or 1, "first heading source row")
+        local row = s:source_to_rendered(5)
+        local col = assert(s.content.lines[row]:find("Release", 1, true)) - 1
+        eq(Links.at(s.buf, s.ns, row - 1, col), definition_first and "#draft" or "#signed", "body link")
+        vim.api.nvim_win_set_cursor(s.win, { row, col })
+        vim.api.nvim_feedkeys(vim.keycode "<CR>", "xt", false)
+        eq(s.content.source_line_map[vim.api.nvim_win_get_cursor(s.win)[1]], definition_first and 11 or 9, "Enter")
+      end)
+      preview.toggle()
+      vim.api.nvim_buf_delete(buf, { force = true })
+      assert(ok, err)
+    end
+  end
+end)
+
 test("quoted Setext underlines belong to the same list item as the heading", function()
   for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
     local content =

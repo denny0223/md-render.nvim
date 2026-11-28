@@ -2012,18 +2012,41 @@ local function strip_container_indent(lines)
     return nil, mismatched
   end
 
-  -- Definitions at the start of a paragraph can consume it entirely, leaving
-  -- no title for a Setext underline. Reuse the same normalized source rows.
-  local function paragraph_underline(line, first_reference, last)
-    local level = Markdown.parse_setext_underline(line)
-    if not level or not first_reference then return level end
+  local function paragraph_definitions(first_reference, last)
     local sources = {}
     for row = first_reference, last do
       sources[#sources + 1] = row
     end
     local paragraph = vim.list_slice(result, first_reference, last)
     local _, consumed = Markdown.parse_reference_links(paragraph, origins, sources, indents)
-    if not consumed[#sources] then return level end
+    return consumed
+  end
+
+  -- A paragraph consisting entirely of definitions leaves no Setext title.
+  local function paragraph_underline(line, first_reference, last)
+    local level = Markdown.parse_setext_underline(line)
+    if not level or not first_reference then return level end
+    if not paragraph_definitions(first_reference, last)[last - first_reference + 1] then return level end
+  end
+
+  -- An open definition paragraph owns its first blank. Once it disappears,
+  -- a later blank must supply the item's indentation if it has no other child.
+  local function blank_list_item(items, empty, width, first_reference, row)
+    local column = items[#items]
+    if not column then return end
+    if empty and empty.column == column and empty.row == row - 1 then
+      if width < column then
+        items[#items] = nil
+        return
+      end
+      empty.row = row
+      return empty
+    end
+    if not first_reference then return end
+    local follows_empty = empty and empty.column == column and empty.row == first_reference - 1
+    if not origins[first_reference].list_content and not follows_empty then return end
+    local consumed = paragraph_definitions(first_reference, row - 1)
+    if vim.tbl_count(consumed) == row - first_reference then return { column = column, row = row } end
   end
 
   local function quoted_header(row, header, header_column, owner, inner, in_paragraph, lazy)
@@ -2238,7 +2261,7 @@ local function strip_container_indent(lines)
         if col then
           list_bases[i], origin.list_content = base, item_content
         end
-        empty_item = col and item_content == "" and col or nil
+        if col and item_content == "" then empty_item = { column = col, row = i } end
         local opens_item = col ~= nil
         if origin.list_prefixes and not col and ws - base >= 4 then
           own_indented_code(i, line, base)
@@ -2338,9 +2361,8 @@ local function strip_container_indent(lines)
           end
         end
       else
+        empty_item = blank_list_item(item_cols, empty_item, root_ws, paragraph_column and paragraph_reference, i)
         paragraph_column, table_column, paragraph_item = nil, nil, nil
-        if empty_item and item_cols[#item_cols] == empty_item then table.remove(item_cols) end
-        empty_item = nil
       end
     end
 
@@ -2405,8 +2427,14 @@ local function strip_container_indent(lines)
         goto next_source
       end
     end
-    if content:match "^%s*$" and quote.empty_item and quote.items[#quote.items] == quote.empty_item then
-      table.remove(quote.items)
+    if content:match "^%s*$" then
+      quote.empty_item = blank_list_item(
+        quote.items,
+        quote.empty_item,
+        fence_mod.indent_columns(content, column),
+        quote.paragraph and quote.paragraph_reference,
+        i
+      )
     end
     local item_column = quote.items[#quote.items] or 0
     local matched_base = list_ancestor_column(quote.items, fence_mod.indent_columns(content:match "^[ \t]*", column))
@@ -2502,7 +2530,7 @@ local function strip_container_indent(lines)
     result[i] = string.rep("> ", depth) .. content
     local leaf = content
     if col then leaf = item_content end
-    quote.empty_item = col and leaf:match "^[ \t]*$" and col or nil
+    if col and leaf == "" then quote.empty_item = { column = col, row = i } end
     local paragraph_leaf = col and leaf or strip_container_prefix(leaf, local_base, column)
     local was_paragraph = quote.paragraph
     local in_paragraph = was_paragraph and not missing_item and not col

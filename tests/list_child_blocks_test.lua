@@ -246,6 +246,50 @@ test("HTML delimiters stay visible in indented code after a quoted list", functi
   end
 end)
 
+test("a definition-only item closes on an unindented blank after its paragraph", function()
+  local payload = "[Go](#t)"
+  for _, prefix in ipairs { "", "> " } do
+    for _, case in ipairs {
+      { { "- [r]: #u", "", "" }, true },
+      { { "- [r]: #u", "  ", " " }, true },
+      { { "- [r]: #u", "", "  ", "" }, true },
+      { { "- [r]:", "  #u", "  'a", "  title'", "  [s]: #v", "", "" }, true },
+      { { "- [s]: #v", "", "  [r]: #u", "", "" }, true },
+      { { "-", "  [r]: #u", "", "" }, true },
+      { { "- sibling", "- [r]: #u", "", "" }, true },
+      { { "- [r]: #u", "" }, false },
+      { { "- [r]: #u", "", "  " }, false },
+      { { "- [r]: #u", "  ", "  " }, false },
+      { { "- [r]: #u", "", "\t" }, false },
+      { { "- [r]: #u", "  paragraph", "", "" }, false },
+      { { "- earlier", "", "  [r]: #u", "", "" }, false },
+    } do
+      local source = {}
+      for _, line in ipairs(case[1]) do
+        source[#source + 1] = prefix .. line
+      end
+      local row = #source + 1
+      vim.list_extend(source, { prefix .. "    " .. payload, "", "[r]" })
+      local c, spans = build(source)
+      local links = { { row + 2, "r", "#u" } }
+      if case[2] then
+        local rendered = vim.fn.index(c.source_line_map, row) + 1
+        eq(c.lines[rendered], (prefix == "" and "" or "│     ") .. payload, "literal text: " .. vim.inspect(source))
+        eq(style(spans, "String")[1][2], row, "code style maps to the physical Markdown row")
+      else
+        table.insert(links, 1, { row, "Go", "#t" })
+      end
+      eq(targets(c), links, "item and reference targets: " .. vim.inspect(source))
+    end
+  end
+end)
+
+test("closing an empty nested item retains the parent list's content column", function()
+  local c = build { "- parent", "  - [r]: #u", "", "", "    [Go](#t)", "", "      [literal](#v)", "", "[r]" }
+  eq(targets(c), { { 5, "Go", "#t" }, { 9, "r", "#u" } }, "parent paragraph stays active and its code stays literal")
+  eq(c.lines[vim.fn.index(c.source_line_map, 7) + 1], "  [literal](#v)", "indented code keeps the parent margin")
+end)
+
 test("CM318 fenced children preserve every literal payload row and sibling", function()
   for _, lang in ipairs { "", "lua" } do
     local c, spans = build { "- a", "- ```" .. lang, "  b", "", "", "  ```", "- c" }

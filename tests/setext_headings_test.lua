@@ -306,6 +306,42 @@ test("a list heading starts at its first visible lazy row after a reference defi
   end
 end)
 
+test("definitions leave an otherwise titleless underline in its paragraph", function()
+  for _, prefix in ipairs { { "", "" }, { "- ", "  " }, { "> - ", ">   " } } do
+    for _, marker in ipairs { "---", "-" } do
+      local content = build {
+        prefix[1] .. "[r]: guide.md",
+        prefix[2] .. marker,
+        prefix[2] .. "Operations handover",
+        prefix[2] .. "---",
+        "",
+        "Read [r].",
+      }
+      local heading = assert(headings(content)[1])
+      eq({ heading[1]:match "(## .*)$", heading[2] }, { "## " .. marker .. " Operations handover", 2 }, "title and row")
+      eq(content.source_line_map[Links.anchor_row("#" .. marker .. "-operations-handover", content) + 1], 2, "anchor")
+      eq(content.link_metadata[1].url, "guide.md", "reference target")
+    end
+  end
+  eq(build({ "[r]: /ok", "---" }).lines, { "---" }, "the marker alone is visible paragraph text")
+  for _, source in ipairs { { "[r]: /ok", "", "---" }, { "- [r]: /ok", "---" } } do
+    local content = build(source)
+    eq(content.lines[#content.lines], string.rep("─", 60), "a blank or an item exit permits a real rule")
+  end
+end)
+
+test("indented text after a definition stays in the same physical paragraph", function()
+  local content = build { "[r]: /ok", "    Delivery [r]", "notes", "---" }
+  eq(headings(content), { { "## Delivery r notes", 2 } }, "four extra columns cannot interrupt the paragraph")
+  eq(content.link_metadata[1].url, "/ok", "the heading contains a resolved reference")
+  content = build { "[r]: /ok", "    Delivery", "[late]: /ignored", "", "Read [r] and [late]." }
+  eq(#content.link_metadata, 1, "a later definition spelling remains part of the visible paragraph")
+  eq(content.link_metadata[1].url, "/ok", "only the initial definition resolves")
+  content = build { "[r]: /ok", "", "    Delivery [r]", "" }
+  eq(#content.link_metadata, 0, "an intervening blank permits real indented code")
+  assert(vim.tbl_contains(content.lines, "Delivery [r]"), "the code displays its literal brackets")
+end)
+
 test("quoted Setext underlines belong to the same list item as the heading", function()
   for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
     local content =

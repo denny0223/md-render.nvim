@@ -2023,10 +2023,12 @@ local function strip_container_indent(lines)
   end
 
   -- A paragraph consisting entirely of definitions leaves no Setext title.
-  local function paragraph_underline(line, first_reference, last)
+  local function paragraph_underline(line, first_reference, last, origin)
     local level = Markdown.parse_setext_underline(line)
     if not level or not first_reference then return level end
     if not paragraph_definitions(first_reference, last)[last - first_reference + 1] then return level end
+    -- Definitions leave the would-be underline as the first visible paragraph text.
+    origin.continuation_depth, origin.reference_boundary = #origin.quote_columns, nil
   end
 
   -- An open definition paragraph owns its first blank. Once it disappears,
@@ -2302,7 +2304,7 @@ local function strip_container_indent(lines)
         local table_body = not opens_item and table_column == leaf_column and markdown_table.is_body_row(leaf)
         local underline = not opens_item
           and paragraph_column == leaf_column
-          and paragraph_underline(leaf, paragraph_reference, i - 1)
+          and paragraph_underline(leaf, paragraph_reference, i - 1, origin)
         -- A task on the first physical list marker owns its checkbox. Other
         -- container prefixes on the same line leave that spelling in the cell.
         local task = opens_item and not origin.list_prefixes and Markdown.task_marker(leaf) or nil
@@ -2348,7 +2350,9 @@ local function strip_container_indent(lines)
             origin.setext_level = underline
             if paragraph_item then expose_block_item(paragraph_item, i) end
             paragraph_column, paragraph_item = nil, nil
-          elseif not lazy_item and (opens_item or not paragraph_column or is_block_start(leaf, true)) then
+          elseif
+            not origin.continuation_depth and (opens_item or not paragraph_column or is_block_start(leaf, true))
+          then
             paragraph_column = not is_block_start(leaf, false) and leaf_column or nil
             paragraph_reference = leaf:match "^[ \t]*%[" and i or nil
             paragraph_item = opens_item
@@ -2566,7 +2570,8 @@ local function strip_container_indent(lines)
       and paragraph_underline(
         expand_leading_tabs(paragraph_leaf, column + table_base),
         quote.paragraph_reference,
-        i - 1
+        i - 1,
+        origin
       )
     local parsed_header = not underline
       and quoted_header(i, paragraph_leaf, column + table_base, quote, table_base, in_paragraph)
@@ -2602,14 +2607,17 @@ local function strip_container_indent(lines)
     if underline then
       origin.setext_level = underline
       if quote.paragraph_item then expose_block_item(quote.paragraph_item, i, quote) end
-    elseif not origin.code and is_thematic_break(paragraph_leaf) then
+    elseif not origin.code and not origin.continuation_depth and is_thematic_break(paragraph_leaf) then
       origin.quote_rule_indent = local_base
     end
     quote.paragraph = not origin.code
       and not underline
-      and not is_block_start(
-        expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
-        not col and was_paragraph
+      and (
+        origin.continuation_depth == depth
+        or not is_block_start(
+          expand_leading_tabs(paragraph_leaf, column + (col or local_base)),
+          not col and was_paragraph
+        )
       )
     if quote.paragraph and not col then
       origin.paragraph_content = list_paragraph_content(paragraph_leaf, local_base, column)
@@ -2885,9 +2893,12 @@ local function join_paragraph_continuations(
       -- paragraph, so they must be joined onto the marker line.
       local starts_list_item = not in_code and list_bases[src] ~= nil and is_list_item(line)
       local empty_list_item = starts_list_item and select(4, Markdown.list_marker_type(line)):match "^[ \t]*$"
-      local in_paragraph = #para > 0 or (is_list_item(line) and list_bases[src] == nil and not line:match "^    ")
       local block_line = quote_prefix and (line_origin.paragraph_content or strip_container_prefix(line, base, column))
         or line
+      -- A consumed definition leaves its paragraph open for indented text on the next physical row.
+      local in_paragraph = #para > 0
+        or (reference_defs and reference_defs[src - 1] and block_line:match "^    ")
+        or (is_list_item(line) and list_bases[src] == nil and not line:match "^    ")
 
       if
         in_code
@@ -3715,7 +3726,7 @@ function ContentBuilder:render_document(lines, opts)
       or origin.html
       or next_origin.code
       or next_origin.html
-      or is_list_item(content)
+      or (not origin.continuation_depth and is_list_item(content))
       or (container_indents[src] or "") ~= (container_indents[next_src] or "")
       or #origin.quote_columns ~= #next_origin.quote_columns
       or origin.list_column ~= next_origin.list_column
@@ -5014,7 +5025,7 @@ function ContentBuilder:render_document(lines, opts)
       end
       goto continue
     end
-    if not in_code_block and is_thematic_break(line) then
+    if not in_code_block and not origin.continuation_depth and is_thematic_break(line) then
       if lines_shown > 0 and not prev_was_hr then
         self:add_line(indent)
         lines_shown = lines_shown + 1

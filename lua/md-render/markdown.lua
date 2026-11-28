@@ -2661,12 +2661,13 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
       local line = parts[row]
       local index = first + row - 1
       local origin = origins and origins[src_indices and src_indices[index] or index]
+      local follows_definition = origin and row > 1 and consumed[index - 1]
       local label, destination, finish
       -- Fully matched paragraph rows discard indentation. A lazy row keeps
       -- the whitespace left after its last physical container prefix.
       if not paragraph and not (origin and origin.indented_lazy) then
         local start = starts[row]
-        if origin and row > 1 and consumed[index - 1] then start = start + #line:match "^[ \t]*" end
+        if follows_definition then start = start + #line:match "^[ \t]*" end
         label, destination, finish = inline.reference_definition(text, start)
       end
       if finish then
@@ -2677,7 +2678,8 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
         until row > #parts or starts[row] > finish
         definition_ends[index] = first + row - 2
       else
-        paragraph = (origin and origin.continuation_depth == depth) or not Markdown.is_block_start(line, paragraph)
+        paragraph = (origin and origin.continuation_depth == depth)
+          or not Markdown.is_block_start(line, paragraph or (follows_definition and line:match "^    "))
         row = row + 1
       end
     end

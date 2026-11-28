@@ -550,7 +550,7 @@ test("the split opens with the cursor at the same height as in the source", func
   cleanup(source, render_win)
 end)
 
-local function open_table_split(lines)
+local function open_split(lines)
   local source = vim.api.nvim_create_buf(false, false)
   vim.bo[source].filetype = "markdown"
   vim.api.nvim_buf_set_lines(source, 0, -1, false, lines)
@@ -563,7 +563,7 @@ local function open_table_split(lines)
 end
 
 test("both split cursors stay on the physical row of a wrapped pipe-table cell", function()
-  local source, source_win, render_win, session = open_table_split {
+  local source, source_win, render_win, session = open_split {
     "# Handoff",
     "",
     "> 資產負責團隊 | 值班主管狀態 | 文件",
@@ -593,13 +593,13 @@ test("both split cursors stay on the physical row of a wrapped pipe-table cell",
 end)
 
 test("a converted HTML table keeps the interpolated cursor inside its source block", function()
-  local source, source_win, render_win, session = open_table_split {
+  local source, source_win, render_win, session = open_split {
     "# Handoff",
     "",
     "<table>",
     "<tr><th>Team</th><th>Contact</th></tr>",
     "<tr><td>A</td><td>Primary</td></tr>",
-    "<tr><td>B</td><td>Reserve</td></tr>",
+    '<tr><td>B</td><td><a href="notes.md">Reserve</a></td></tr>',
     "</table>",
     "",
     "After",
@@ -608,10 +608,63 @@ test("a converted HTML table keeps the interpolated cursor inside its source blo
   assert_true(session.content.table_lines[line - 1], "Reserve is displayed in a table")
   local interpolated = math.floor(session:rendered_to_source_f(line) + 0.5)
   assert_true(interpolated > session:rendered_to_source(line), "HTML rows share the opening tag's source")
-  vim.api.nvim_win_set_cursor(render_win, { line, 0 })
+  local col = session.content.lines[line]:find("Reserve", 1, true) - 1
+  vim.api.nvim_win_set_cursor(render_win, { line, col })
+  assert_eq(require("md-render.links").at(session.buf, session.ns, line - 1, col), "notes.md", "Reserve is a link")
   echo_from_render(session, render_win)
   assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the source cursor advances inside the HTML")
   cleanup(source, render_win)
+end)
+
+test("a joined link keeps each label byte on its physical source line in a split", function()
+  local source, source_win, render_win, session = open_split {
+    "# Handoff",
+    "",
+    "> [Bin](#end) [NORTH",
+    "> WEST brass anchor parts replacement TAIL](#end) ready.",
+    "",
+    "## End",
+  }
+  local function read(word)
+    assert(vim.fn.search(word, "cw") > 0, word)
+    echo_from_render(session, render_win)
+    return vim.api.nvim_win_get_cursor(render_win)
+  end
+  local function source_line()
+    return vim.api.nvim_win_get_cursor(source_win)[1]
+  end
+  local function shadow_line()
+    local ns = vim.api.nvim_create_namespace "md_render_shadow"
+    local marks = vim.api.nvim_buf_get_extmarks(source, ns, 0, -1, {})
+    return marks[1] and marks[1][2] + 1
+  end
+
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  session._sync_from_source(source_win)
+  local first = read "NORTH"
+  assert_eq(source_line(), 3, "first label word belongs to the opening line")
+  local second = read "WEST"
+  assert_eq(second[1], first[1], "both source lines share this rendered row")
+  assert_eq(source_line(), 4, "moving horizontally follows the word on the second line")
+  assert_eq(shadow_line(), 4, "source shadow follows the same word")
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win), second, "source sync keeps the byte already on this line")
+  read "Bin"
+  assert_eq(source_line(), 3, "the other link on this row keeps its own source")
+  local tail = read "TAIL"
+  assert_true(tail[1] > second[1], "the label wraps")
+  assert_eq(source_line(), 4, "the final wrapped label fragment belongs to the second source line")
+  local plain = read "ready"
+  local interpolated = math.floor(session:rendered_to_source_f(plain[1]) + 0.5)
+  assert_true(interpolated ~= 4, "ordinary text and the label have different mappings on this row")
+  assert_eq(source_line(), interpolated, "text after the link keeps interpolated scrolling")
+
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  session._sync_from_source(source_win)
+  vim.api.nvim_win_set_cursor(render_win, second)
+  vim.cmd.close()
+  assert_eq(source_line(), 4, "closing before CursorMoved still returns to the active label byte")
+  cleanup(source)
 end)
 
 print(string.format("split_cursor_sync_test: %d passed, %d failed", pass_count, fail_count))

@@ -60,7 +60,8 @@
 ---@field highlights MdRender.LineHighlight[]
 ---@field highlight_ns? integer namespace containing the rendered Markdown styles
 ---@field link_metadata MdRender.LinkMetadata[]
----@field link_sources? table<integer, { link: MdRender.LinkMetadata, source: MdRender.SourceMap }[]> link labels that cross their rendered row's source
+---@field paragraph_link_starts? table<integer, integer> first link_metadata index per rendered row of a joined paragraph
+---@field link_sources? table<integer, MdRender.SourceMap> per-link byte maps when its rendered row has another source
 ---@field code_blocks MdRender.CodeBlock[]
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
@@ -170,6 +171,7 @@ function ContentBuilder:result()
     lines = self.lines,
     highlights = self.highlights,
     link_metadata = self.link_metadata,
+    paragraph_link_starts = self.paragraph_link_starts,
     link_sources = self.link_sources,
     code_blocks = self.code_blocks,
     callout_folds = self.callout_folds,
@@ -366,11 +368,13 @@ local function add_rendered_link(self, entry)
   if source then
     entry.source = nil
     local row = entry.line + 1
+    local index = #self.link_metadata + 1
+    self.paragraph_link_starts = self.paragraph_link_starts or {}
+    self.paragraph_link_starts[row] = self.paragraph_link_starts[row] or index
     for _, run in ipairs(source.runs) do
       if run.col < source.length and run.source_line ~= self.source_line_map[row] then
         self.link_sources = self.link_sources or {}
-        self.link_sources[row] = self.link_sources[row] or {}
-        table.insert(self.link_sources[row], { link = entry, source = source })
+        self.link_sources[index] = source
         break
       end
     end

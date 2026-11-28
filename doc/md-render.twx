@@ -107,13 +107,21 @@ Snacks 設定另用 :checkhealth snacks 檢查。這些檢查不代表實際顯�
                                                           *md-render-icons*
 圖示字型與替代方式
 
-預設 "nerd" 使用 Nerd Font 圖示，字型由終端機提供；圖示外掛不會安裝字型。
-要選用標準 Unicode 圖示： >lua
+預設圖示樣式是 "auto"。md-render 第一次渲染圖示時讀取 g:have_nerd_font。
+布林值 true 或數字 1 會選用 "nerd"，其餘情況（含未設定）選用 "unicode"。
 
-  require("md-render.icons").setup { style = "unicode" }
+如果升級後想沿用原本的 Nerd Font 樣式，可在這次 Neovim 執行下列指令，
+再關閉並重開同一份預覽比較。 >vim
+
+  :lua require("md-render.icons").setup { style = "nerd" }
 <
-style = "nerd" 可恢復預設；變更後請關閉並重開預覽。
-Unicode 配合 Neovim 預設的 'emoji' 設定；若已停用，請先 :set emoji。
+指定 style = "unicode" 可固定使用標準圖示。要保存偏好，請將 Lua 呼叫放在
+lazy.nvim 載入 md-render 的 config 回呼中，和既有的圖片後端設定放在一起。
+使用 vim.pack 或 mini.deps 時，請在載入 md-render 後呼叫。
+
+重新繪製預覽時會沿用已選定的樣式。修改 g:have_nerd_font 後，可再呼叫
+require("md-render.icons").setup { style = "auto" }，並重開預覽以套用新偏好。
+Unicode 配合 Neovim 預設的 'emoji' 設定。若已停用，請用 :set emoji 並重開預覽。
 Checkbox 三態為 ⬜／✅／➖；➖ 表示部分完成，沒有方框。
 
 檔案與媒體圖示依序採用 nvim-web-devicons、mini.icons、內建圖示。
@@ -131,13 +139,15 @@ https://github.com/googlefonts/noto-emoji#monochrome-font
 重新啟動 Kitty 並重開預覽。字型對應也會影響作者正文中的相同字元。
 其他終端需使用各自的符號字型設定；只選用 Unicode 仍可能顯示彩色 emoji。
 
-若圖示不正確，先執行 :checkhealth md-render。檔案與媒體圖示可查看來源： >vim
+:checkhealth md-render 會說明選用的樣式與原因。要查詢檔案或媒體圖示的樣式與
+來源，可執行下列指令。 >vim
 
   :lua vim.print(require('md-render.icons').inspect('example.png', 'image'))
 <
-kind 為 "file"（預設）、"image" 或 "video"。inspect 使用正常的解析流程，
-可能載入選用外掛。Neovim 只能提供碼位與欄寬，無法確認終端實際畫出的字形。
-若碼位正確，請檢查終端字型；Kitty 可用 kitty --debug-font-fallback 查看來源。
+kind 為 "file"（預設）、"image" 或 "video"。inspect 可能載入選用的圖示外掛。
+渲染第一個圖示前，兩種檢查顯示 "auto" 依當下偏好會選的樣式，實際選擇留到渲染時
+才確定。Neovim 提供圖示的碼位與欄寬。要確認實際字形，請查看終端選用的字型。
+Kitty 可用 kitty --debug-font-fallback 查看來源。
 https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.symbol_map
 
 ==============================================================================

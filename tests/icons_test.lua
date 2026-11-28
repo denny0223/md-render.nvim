@@ -20,8 +20,7 @@ local function providers(devicons, mini)
   end
 end
 
-eq(icons.config().style, "nerd", "keep the existing default until auto is requested")
-icons.setup { style = "auto" }
+eq(icons.config().requested_style, "auto", "a fresh installation uses auto")
 eq(icons.config().style, "unicode", "an undeclared preference selects Unicode")
 for _, style in ipairs { "ascii", "", false, 1 } do
   eq(pcall(icons.setup, { style = style }), false, "invalid styles are rejected")

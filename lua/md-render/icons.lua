@@ -129,7 +129,7 @@ local UNICODE_CALLOUT_ICONS = {
   QUOTE = "💬",
 }
 
-local config = { style = "nerd", requested_style = "nerd", pending = false }
+local config = { requested_style = "auto", pending = true }
 local collectors = {}
 
 -- Diagnostics can show the current preference without choosing it for the next render.

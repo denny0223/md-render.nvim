@@ -37,7 +37,6 @@ for _, case in ipairs {
       [=[
       local case, check_layout = ...
       vim.opt.rtp:prepend(vim.fn.getcwd())
-      if case == "auto icon style" then require("md-render.icons").setup { style = "auto" } end
       require("md-render.text_size").setup { enabled = false }
       vim.o.hidden, vim.o.swapfile = true, false
       local api = vim.api

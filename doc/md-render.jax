@@ -118,13 +118,24 @@ Web 画像や動画の位置に HTTP 404 などのダウンロードエラーが
                                                         *md-render-icons*
 アイコンフォントと代替表示
 
-既定の "nerd" はターミナルの Nerd Font を使います。
-アイコンプラグインはフォントを導入しません。標準 Unicode を選ぶには： >lua
+既定のアイコンスタイルは "auto" です。初めてアイコンを描画するときに
+g:have_nerd_font を読み取ります。真偽値の true または数値の 1 なら "nerd"、
+未設定の場合やそれ以外の値なら "unicode" を選びます。
 
-  require("md-render.icons").setup { style = "unicode" }
+アップデート後も従来の Nerd Font のスタイルを使いたい場合は、次のコマンドを
+実行し、同じプレビューを開き直して見比べてください。 >vim
+
+  :lua require("md-render.icons").setup { style = "nerd" }
 <
-style = "nerd" で既定に戻せます。変更後はプレビューを開き直してください。
-Unicode は Neovim の既定の 'emoji' 設定を使います。無効なら :set emoji にします。
+標準のアイコンに固定するには style = "unicode" を指定します。設定を保存するなら
+lazy.nvim で md-render を読み込む config 関数に Lua の呼び出しを追加します。
+画像バックエンドの設定があれば同じ関数に書きます。vim.pack や mini.deps では
+md-render を読み込んだ後に呼び出してください。
+
+再描画には一度選んだスタイルを使います。g:have_nerd_font を変更した後は、
+require("md-render.icons").setup { style = "auto" } を呼び出し、プレビューを
+開き直すと新しい設定が反映されます。Unicode は Neovim の既定の 'emoji' 設定を
+使います。無効にしている場合は :set emoji を実行してプレビューを開き直します。
 タスクの状態は ⬜ / ✅ / ➖ です。➖ は部分完了を示し、枠はありません。
 
 ファイルとメディアは nvim-web-devicons、mini.icons、内蔵の順です。
@@ -144,15 +155,17 @@ Kitty を再起動し、プレビューを開き直してください。対応�
 同じフォントを使います。他のターミナルでは、それぞれの記号フォント設定が必要です。
 Unicode の選択だけではカラー emoji になる場合があります。
 
-表示がおかしい場合は :checkhealth md-render を実行します。
-ファイルとメディアのアイコンの出所は次で調べます： >vim
+:checkhealth md-render で、選ばれたスタイルとその理由を確認できます。
+ファイルやメディアのアイコンのスタイルと提供元は次のコマンドで確認できます。 >vim
 
   :lua vim.print(require('md-render.icons').inspect('example.png', 'image'))
 <
-kind は "file"（既定）、"image"、"video" です。inspect は通常の解決処理を使い、
-オプションの提供元を読み込む場合があります。Neovim はコードポイントと表示幅を
-示しますが、実際の字形は確認できません。コードポイントが正しければ、
-ターミナルのフォントを確認します。Kitty では kitty --debug-font-fallback が使えます。
+kind は "file"（既定）、"image"、"video" です。inspect はアイコンを提供する
+プラグインを読み込むことがあります。アイコンを描画する前に調べると、
+どちらもその時点で "auto" が選ぶスタイルを示します。選択が確定するのは
+最初の描画時です。Neovim ではコードポイントと表示幅を確認できます。
+実際の字形は、ターミナルが選んだフォントで決まります。Kitty では
+kitty --debug-font-fallback で確認できます。
 https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.symbol_map
 
 ==============================================================================

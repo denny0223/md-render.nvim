@@ -47,7 +47,6 @@ image.supports_kitty = function()
   error "headless health must not probe a terminal"
 end
 require("md-render.text_size").setup { backend = "native" }
-require("md-render.icons").setup { style = "auto" }
 require("md-render.health").check()
 local report = table.concat(messages, "\n")
 assert(report:find("No attached UI", 1, true), report)
@@ -81,7 +80,7 @@ for _, style in ipairs { "nerd", "unicode" } do
     messages = {}
     require("md-render.health").check()
     report = table.concat(messages, "\n")
-    assert(report:find("Icon style: " .. style, 1, true), report)
+    assert(report:find("Icon style: " .. style .. " (explicitly configured)", 1, true), report)
     local warned = report:find("warn: Unicode icons expect 'emoji'; use :set emoji and reopen previews", 1, true) ~= nil
     assert(warned == (style == "unicode" and not emoji), report)
     assert(vim.o.emoji == emoji, "health must not change the user's emoji setting")

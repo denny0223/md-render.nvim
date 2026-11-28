@@ -5,6 +5,7 @@ package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/in
 local Builder = require("md-render.content_builder").ContentBuilder
 local markdown = require "md-render.markdown"
 local display = require "md-render.display_utils"
+local icons = require "md-render.icons"
 local Links = require "md-render.links"
 require("md-render.image").supports_kitty = function()
   return false
@@ -141,9 +142,10 @@ test("valid markers, marker changes, tabs and tasks retain ownership", function(
   eq(c.source_line_map, { 1, 2, 3, 4, 5, 6, 7 }, "changed marker rows")
   eq(#markers, 7, "every accepted marker owns its row")
   c, markers = build { "999999999. first", "1. [next](/right)", "", "-\titem", "\t- nested", "- [ ] task" }
+  local unchecked = icons.pad_icon(icons.get_checkbox_icon " ") .. " "
   eq(
     c.lines,
-    { "999999999. first", "1000000000. next", "", "• item", "    ▪ nested", "󰄱  task" },
+    { "999999999. first", "1000000000. next", "", "• item", "    ▪ nested", unchecked .. "task" },
     "valid digits, tabs and tasks"
   )
   eq(markers[2], { 2, 0, 12, "1000000000. " }, "display number growth keeps full marker span")

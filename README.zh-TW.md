@@ -17,6 +17,8 @@
 | 一邊編輯，一邊在右側即時預覽 | `:botright vert MdRender split` | 先切到預覽視窗，再執行 `:q` |
 | 在分頁中閱讀 | `:MdRender tab` | 按 `q` |
 
+如果勾選框或摺疊箭頭難以辨認，可以[更換圖示樣式](#圖示字型與-unicode-替代方式)。
+
 左右分割後，焦點會留在原始文字視窗，可以直接繼續編輯；不必存檔，預覽就會更新。剛開啟分割預覽時，在一般模式按 `<C-w>p`（先按 Ctrl-w，再按 p）即可進入預覽；這組按鍵的作用是切到上一個視窗。[按鍵設定範例](#按鍵設定)也提供可自行設定的 `<leader>ms` 快捷鍵。
 
 設定好 Snacks 與 `magick` 後，在預覽中對載入完成的圖片按 Enter，可開啟[圖片分頁](#圖片分頁按鍵)進行縮放與平移。
@@ -153,13 +155,15 @@ add({
 
 ### 圖示字型與 Unicode 替代方式
 
-預設 `nerd` 模式保留 Nerd Font 圖示。要改用標準 Unicode 圖示，請在開啟預覽前設定：
+預設圖示樣式為 `auto`。`vim.g.have_nerd_font` 是 `true` 或數字 `1` 時使用 Nerd Font 圖示，其餘情況（含未設定）使用標準 Unicode 圖示。
+
+升級後，圖示可能改以 emoji 顯示，檔案類型的專屬圖示也可能變少。若要沿用 Nerd Font 樣式，可在載入 md-render 後加入這行設定。
 
 ```lua
-require("md-render.icons").setup { style = "unicode" }
+require("md-render.icons").setup { style = "nerd" }
 ```
 
-Unicode 圖示仍可能顯示彩色。單色 Noto Emoji 設定與字型排查請見 `:help md-render-icons`（[參考手冊](doc/md-render.twx)）。設為 `style = "nerd"` 可恢復預設；變更後請關閉並重開預覽。
+要固定使用標準圖示，可設為 `style = "unicode"`。也可以先用 `:lua` 執行這行設定，再關閉並重開預覽比較。`:checkhealth md-render` 會說明選用樣式的原因。單色 emoji 與字型排查請見 `:help md-render-icons`（[參考手冊](doc/md-render.twx)）。
 
 ### 自動播放與 Mermaid 替代方式
 

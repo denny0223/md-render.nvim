@@ -7,6 +7,10 @@ local Builder = require("md-render.content_builder").ContentBuilder
 local display = require "md-render.display_utils"
 local Links = require "md-render.links"
 local image = require "md-render.image"
+local icons = require "md-render.icons"
+local folded_note = icons.config().style == "nerd" and "│ 󰋽  Fold 󰅂 " or "│ ℹ️ Fold ▶️"
+local unchecked = icons.pad_icon(icons.get_checkbox_icon " ") .. " "
+local completed = icons.pad_icon(icons.get_checkbox_icon "x") .. " "
 image.supports_kitty = function()
   return false
 end
@@ -401,7 +405,7 @@ end)
 test("tasks, media, thematic precedence and fold exits keep their behavior", function()
   local source = { "- > [!NOTE]- Fold", "  > [內](/inside)", "- [ ] [任務](/task)", "- ![圖](/missing.png)" }
   local c = build(source)
-  eq(c.lines, { "• ", "  │ 󰋽  Fold 󰅂 ", "󰄱  任務", "• 圖" }, "ordinary task and media fallback")
+  eq(c.lines, { "• ", "  " .. folded_note, unchecked .. "任務", "• 圖" }, "ordinary task and media fallback")
   eq(
     c.callout_folds,
     { { header_line = 1, source_line = 1, collapsed = true, start_source_line = 1, end_source_line = 2, end_line = 1 } },
@@ -416,7 +420,7 @@ test("tasks, media, thematic precedence and fold exits keep their behavior", fun
   )
   local spans
   c, spans = build { "- [ ] # title", "- [x] [ok](/safe)" }
-  eq(c.lines, { "󰄱  # title", "󰄲  ok" }, "task paragraph does not expose an ATX child")
+  eq(c.lines, { unchecked .. "# title", completed .. "ok" }, "task paragraph does not expose an ATX child")
   eq(heading_ranks(spans), {}, "task title is paragraph text")
   c = build { "- - -", "", "- * * *", "- tail" }
   eq(
@@ -508,8 +512,8 @@ test("public narrow preview rebuild, activation and folding retain accepted owne
       vim.list_extend(expected, {
         "    " .. string.rep("═", width - 4),
         "  • ",
-        "    │ 󰋽  Fold 󰅂 ",
-        "  󰄱  任務",
+        "    " .. folded_note,
+        "  " .. unchecked .. "任務",
         "  • 圖",
         "  ",
         "  跳",

@@ -35,7 +35,7 @@ end
 
 test("checkbox states follow the selected style with stable display width", function()
   local icons = require "md-render.icons"
-  local original_style = icons.config().style
+  local original_style = icons.config().requested_style
   local original_ambiwidth = vim.o.ambiwidth
   for _, style in ipairs { "nerd", "unicode" } do
     icons.setup { style = style }

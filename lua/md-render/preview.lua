@@ -3793,6 +3793,8 @@ MdPreview.show_demo = function()
       "- [x] Completed task",
       "- [-] In-progress task",
       "",
+      "If these checkboxes are hard to distinguish, see `:help md-render-icons` for icon styles.",
+      "",
       "- An item whose text is split across source lines,",
       "  indented to line up with the item, is one paragraph.",
       "- An item can hold a code block of its own:",

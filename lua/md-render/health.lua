@@ -25,7 +25,7 @@ function M.check()
     local reason = icons.style == "nerd" and "g:have_nerd_font enabled" or "no enabled g:have_nerd_font preference"
     health.info("Icon style: auto " .. choice .. icons.style .. " (" .. reason .. ")")
   else
-    health.info("Icon style: " .. icons.style)
+    health.info("Icon style: " .. icons.style .. " (explicitly configured)")
   end
   if icons.style == "nerd" then
     health.info 'If icons are missing or look wrong, choose style = "unicode" in :help md-render-icons'

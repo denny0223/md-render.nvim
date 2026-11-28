@@ -2591,6 +2591,8 @@ local function strip_container_indent(lines)
     if underline then
       origin.setext_level = underline
       if quote.paragraph_item then expose_block_item(quote.paragraph_item, i, quote) end
+    elseif not origin.code and is_thematic_break(paragraph_leaf) then
+      origin.quote_rule_indent = local_base
     end
     quote.paragraph = not origin.code
       and not underline
@@ -3648,8 +3650,7 @@ function ContentBuilder:render_document(lines, opts)
   end
 
   local function add_horizontal_rule(indent, details_body)
-    local width = base_max_width - vim.fn.strdisplaywidth(indent)
-    if details_body then width = width - vim.fn.strdisplaywidth "│ " end
+    local width = base_max_width - self:_display_column(indent)
     local rule = indent .. string.rep("─", math.max(0, math.floor(width / vim.fn.strdisplaywidth "─")))
     self:add_line(rule, { { col = 0, end_col = #rule, hl = "FloatBorder" } })
     if details_body then apply_details_body_prefix(#self.lines - 1, #self.lines) end
@@ -5226,11 +5227,11 @@ function ContentBuilder:render_document(lines, opts)
     else
       local handled = false
 
-      -- Handle code blocks inside blockquotes (both plain blockquotes and callouts)
+      -- Handle block children inside blockquotes and callouts.
       if line:match "^>" then
         local stripped = in_qiita_note and line:gsub("^>[ \t]?", "", 1) or quoted_content
         local code_column = in_qiita_note and origin.column or quote_column
-        local code_quote_prefix = in_qiita_note and "│ "
+        local quote_bars = in_qiita_note and "│ "
           or quote_display_prefix(origin, 0)
           or string.rep("│ ", quote_depth)
         if origin.code_closer and not in_callout_code_block then
@@ -5246,7 +5247,7 @@ function ContentBuilder:render_document(lines, opts)
           if not in_callout_code_block then
             in_callout_code_block = true
             callout_code_fence = fence_mod.opening(stripped, code_column, fence_containers[src_indices[src_idx]])
-            callout_code_prefix = indent .. code_quote_prefix .. string.rep(" ", callout_code_fence.container)
+            callout_code_prefix = indent .. quote_bars .. string.rep(" ", callout_code_fence.container)
             local callout_info = callout_code_fence.lang
             callout_code_lang = callout_info
             -- Split lang:filename (Qiita-style)
@@ -5317,7 +5318,7 @@ function ContentBuilder:render_document(lines, opts)
           if current_alert_type then self:apply_alert_styling(lines_before, #self.lines, current_alert_type, false) end
           handled = true
         elseif origin.code and quote_depth > 0 then
-          local prefix = indent .. code_quote_prefix
+          local prefix = indent .. quote_bars
           if origin.list_column then
             prefix = prefix .. string.rep(" ", origin.list_column)
             stripped = strip_container_prefix(stripped, origin.list_column + 4, code_column)
@@ -5340,6 +5341,10 @@ function ContentBuilder:render_document(lines, opts)
             { col = math.min(#prefix, byte_pos), end_col = byte_pos, hl = "String" },
           })
           detect_urls_in_code_line(self, stripped, #prefix, byte_pos)
+          handled = true
+        elseif origin.quote_rule_indent then
+          add_horizontal_rule(indent .. quote_bars .. string.rep(" ", origin.quote_rule_indent))
+          if current_alert_type then self:apply_alert_styling(lines_before, #self.lines, current_alert_type, false) end
           handled = true
         end
       end

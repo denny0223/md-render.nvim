@@ -150,6 +150,7 @@ do
           { "<hr>" },
           { "- item", "", "  ---" },
           { "<details open>", "<summary>Title</summary>", "", "---", "", "</details>" },
+          { "<details open>", "<summary>Title</summary>", "", "> > ***", "", "</details>" },
           { "<details open>", "<summary>Title</summary>", "<hr>", "</details>" },
           { "body[^1]", "", "[^1]: note" },
         } do

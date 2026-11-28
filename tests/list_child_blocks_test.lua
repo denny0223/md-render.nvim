@@ -481,6 +481,37 @@ test("quoted child fences retain literal payload and owner margins", function()
   end
 end)
 
+test("a quoted thematic break keeps its own source row and container margins", function()
+  for _, case in ipairs {
+    { "> - [r]:", "> ---", "│ " },
+    { "> - [r]:", "> - - -", "│ " },
+    { "> > - [r]:", "> > ***", "│ │ " },
+    { "> a", ">    ***", "│ " },
+    { "> - item", ">   _ _ _", "│   " },
+    { "> - > item", ">   > ***", "│   │ " },
+  } do
+    local c = build({ case[1], case[2] }, { indent = "  " })
+    local prefix = "  " .. case[3]
+    eq(c.lines[#c.lines], prefix .. string.rep("─", 24 - vim.fn.strdisplaywidth(prefix)), "rule fits its container")
+    eq(c.source_line_map[#c.lines], 2, "physical rule row")
+    eq(c.heading_labels, {}, "standalone rule has no heading")
+    eq(targets(c), {}, "rule cannot supply a reference destination")
+  end
+
+  for _, case in ipairs { { "> a", ">     ***", "│ a ***" }, { "> - a", ">       ***", "│ • a ***" } } do
+    eq(build({ case[1], case[2] }).lines, { case[3] }, "four relative columns continue the open paragraph")
+  end
+  local c = build { "> - [r]:", ">   ---" }
+  eq(c.heading_labels[2], "## [r]:", "underline inside the item remains a Setext heading")
+  local spans
+  c, spans = build { ">     ---" }
+  eq(c.lines, { "│     ---" }, "four columns of quote content open literal code")
+  eq(style(spans, "String"), { { 0, 1, #"│ ", #"│     ---", "    ---" } }, "literal code highlight")
+  c, spans = build { "> [!NOTE]", "> ***" }
+  eq(c.lines[2], "│ " .. string.rep("─", 22), "rule remains inside the callout")
+  eq(style(spans, "MdRenderAlertNoteBg")[2][2], 2, "callout background covers its divider")
+end)
+
 test("tasks, media, thematic precedence and fold exits keep their behavior", function()
   local source = { "- > [!NOTE]- Fold", "  > [內](/inside)", "- [ ] [任務](/task)", "- ![圖](/missing.png)" }
   local c = build(source)

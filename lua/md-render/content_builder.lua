@@ -795,7 +795,9 @@ end
 --- than leaving it at plain size.
 local MIN_SCALED_HEADING_WIDTH = 12
 
-local parse_atx_heading = require("md-render.markdown").parse_atx_heading
+local Markdown = require "md-render.markdown"
+local parse_atx_heading = Markdown.parse_atx_heading
+local is_thematic_break = Markdown.is_thematic_break
 
 --- How to draw a source line's heading, and the width its text has to wrap to
 --- in order to fit once scaled. Returns nil when the heading must stay plain.
@@ -1328,22 +1330,6 @@ function ContentBuilder:add_fold_indicator(line_idx, is_collapsed)
   self.lines[line_idx + 1] = line .. indicator
 end
 
---- Render a markdown document into the builder.
---- This is the shared rendering loop used by both PR body rendering and markdown preview.
----@param self MdRender.ContentBuilder
----@param lines string[] Pre-processed lines (already renumbered and cleaned)
----@param opts? MdRender.RenderDocumentOpts
---- Check if a line is a Markdown thematic break (---, ***, ___, etc.)
----@param line string
----@return boolean
-local function is_thematic_break(line)
-  local stripped = line:gsub("%s", "")
-  if #stripped < 3 then return false end
-  local ch = stripped:sub(1, 1)
-  if ch ~= "-" and ch ~= "*" and ch ~= "_" then return false end
-  return stripped == string.rep(ch, #stripped)
-end
-
 -- Display readers consume the same complete tokens as the inline scanner.
 -- Raw-text elements own their payload even inside another accepted HTML block.
 local function html_literal_owned(ranges, pos)
@@ -1682,7 +1668,6 @@ local function html_table_to_pipe(html_lines)
   return result
 end
 
-local Markdown = require "md-render.markdown"
 local is_block_start = Markdown.is_block_start
 
 --- Check if a line opens a list item (bullet or ordered).
@@ -2287,6 +2272,9 @@ local function strip_container_indent(lines)
         if opens_item then
           leaf, leaf_column = item_content, col
         end
+        if not lazy_item and Markdown.is_atx_or_thematic_break(leaf, leaf_column) then
+          origin.reference_boundary = true
+        end
         local html_kind = not is_fence
           and html_block.start(leaf, paragraph_column == leaf_column and not opens_item, leaf_column)
         if html_kind then
@@ -2536,6 +2524,7 @@ local function strip_container_indent(lines)
     local in_paragraph = was_paragraph and not missing_item and not col
     local table_base = col or local_base
     local leaf_indent = fence_mod.indent_columns(paragraph_leaf:match "^[ \t]*", column + table_base)
+    if Markdown.is_atx_or_thematic_break(paragraph_leaf, column + table_base) then origin.reference_boundary = true end
     local html_kind = not quote.fence and html_block.start(paragraph_leaf, in_paragraph, column + table_base)
     if html_kind then
       origin.html = i
@@ -2558,7 +2547,12 @@ local function strip_container_indent(lines)
     if not quote.fence and Markdown.is_math_fence(paragraph_leaf) then
       origin.quoted_math_marker = { base = base, depth = depth, inner = table_base, list_gaps = quote.list_gaps }
     end
-    local underline = in_paragraph and paragraph_underline(paragraph_leaf, quote.paragraph_reference, i - 1)
+    local underline = in_paragraph
+      and paragraph_underline(
+        expand_leading_tabs(paragraph_leaf, column + table_base),
+        quote.paragraph_reference,
+        i - 1
+      )
     local parsed_header = not underline
       and quoted_header(i, paragraph_leaf, column + table_base, quote, table_base, in_paragraph)
     if parsed_header then
@@ -2882,6 +2876,7 @@ local function join_paragraph_continuations(
         in_code
         or is_fence
         or empty_list_item
+        or line_origin.setext_level
         or (is_block_start(block_line, in_paragraph) and not starts_list_item)
       then
         -- Flush accumulated paragraph
@@ -3208,6 +3203,10 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
   end
 end
 
+--- Render Markdown source lines and record their positions in the preview.
+---@param self MdRender.ContentBuilder
+---@param lines string[]
+---@param opts? MdRender.RenderDocumentOpts
 function ContentBuilder:render_document(lines, opts)
   opts = opts or {}
   self._details_prefix_width, self._details_indent = nil, nil

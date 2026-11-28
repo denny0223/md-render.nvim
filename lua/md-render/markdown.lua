@@ -56,6 +56,30 @@ function Markdown.parse_setext_underline(line)
   if line:match "^ ? ? ?%-+[ \t]*$" then return 2 end
 end
 
+--- Check if a line is a Markdown thematic break (---, ***, ___, etc.)
+---@param line string
+---@return boolean
+function Markdown.is_thematic_break(line)
+  local stripped = line:gsub("%s", "")
+  if #stripped < 3 then return false end
+  local ch = stripped:sub(1, 1)
+  if ch ~= "-" and ch ~= "*" and ch ~= "_" then return false end
+  return stripped == string.rep(ch, #stripped)
+end
+
+--- ATX headings and thematic breaks end an open paragraph in every container.
+--- Four columns beyond the container keep marker-looking text in the paragraph.
+---@param line string container-relative source
+---@param column? integer physical column where the container content starts
+---@return boolean
+function Markdown.is_atx_or_thematic_break(line, column)
+  local indent, marker = line:match "^([ \t]*)([#*_-])"
+  if not marker or fence_mod.indent_columns(indent, column) >= 4 then return false end
+  line = line:sub(#indent + 1)
+  if marker == "#" then return Markdown.parse_atx_heading(line) ~= nil end
+  return Markdown.is_thematic_break(line)
+end
+
 --- Slugs use semantic heading text, before terminal-specific presentation.
 ---@param text string raw heading text (after # markers)
 ---@param ref_links? table<string, string>
@@ -2540,9 +2564,7 @@ function Markdown.is_block_start(line, in_paragraph)
   if Markdown.parse_atx_heading(line) then return true end
   if Markdown.list_marker_type(line, in_paragraph) then return true end
   if line:match "^>" then return true end
-  local stripped = line:gsub("%s", "")
-  local marker = stripped:sub(1, 1)
-  if #stripped >= 3 and marker:match "[-_*]" and stripped == string.rep(marker, #stripped) then return true end
+  if Markdown.is_thematic_break(line) then return true end
   if in_paragraph and Markdown.parse_setext_underline(line) then return true end
   if line:match "^%[%^.+%]:" then return true end
   if line:match "^%[!%a+%]" then return true end -- callout header (marker already stripped)
@@ -2560,8 +2582,8 @@ end
 
 --- Strip only explicit containers; lazy quote continuation belongs to block parsing.
 local function reference_content(line, origin)
-  -- An accepted underline closes its paragraph, including any unfinished definition.
-  if origin and origin.setext_level then return "", #origin.quote_columns, false end
+  -- A heading or thematic break closes its paragraph, including any unfinished definition.
+  if origin and (origin.setext_level or origin.reference_boundary) then return "", #origin.quote_columns, false end
   -- The source parser already removed every enclosing list and quote.
   -- An empty masked row must still separate definitions across opaque blocks.
   if origin and line ~= "" then
@@ -2587,6 +2609,7 @@ local function reference_content(line, origin)
     local width = fence_mod.indent_columns(gap, column + #prefix)
     line = string.rep(" ", width <= 4 and 0 or width - 1) .. content
   end
+  if Markdown.is_atx_or_thematic_break(line, column) then line = "" end
   return line, depth, content ~= nil
 end
 

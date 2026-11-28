@@ -527,6 +527,74 @@ test("reference paragraphs and multiline definitions stay in their source contai
   eq(link_texts(read(inside .. '[guide]: #guide "start', shifted .. 'end"')), link, "a title stays in its item")
 end)
 
+test("headings and thematic breaks interrupt unfinished reference definitions", function()
+  local opts = { max_width = 24 }
+  local function read(first, second)
+    return build({ first, second, "", "[Jump][k]", "", "[k]: #default" }, opts)
+  end
+  for _, source in ipairs {
+    { "- [k]:", "---" },
+    { "> - [k]:", "> ---" },
+    { "- 2) [k]:", "  ---" },
+    { "[k]:", "###" },
+    { "> 12345) [k]:", ">        ***" },
+  } do
+    local c = read(source[1], source[2])
+    eq(
+      link_texts(c),
+      { { "k", "#default", 1 }, { "Jump", "#default", 4 } },
+      "both uses resolve to the later definition"
+    )
+    assert(vim.tbl_contains(c.source_line_map, 2), "the interrupted block retains its physical source row")
+  end
+  local quoted_item, margin = "> 12345) [k]:", ">        "
+  for _, underline in ipairs { { "===", "#" }, { "--", "##" } } do
+    -- The item content starts in column 9. One tab advances three columns.
+    local heading = read(quoted_item, margin .. "\t" .. underline[1])
+    eq(
+      link_texts(heading),
+      { { "k", "#default", 1 }, { "Jump", "#default", 4 } },
+      "a Setext heading owns the tabbed underline"
+    )
+    local row = heading.link_metadata[1].line + 1
+    eq(heading.lines[row]:match "(#+) k:$", underline[2], "the first source row is the heading")
+    local indented = read(quoted_item, margin .. "\t " .. underline[1])
+    eq(
+      link_texts(indented),
+      { { "Jump", underline[1], 4 } },
+      "four extra columns keep the destination in the paragraph"
+    )
+  end
+  local c = read("- [k]:", "---")
+  eq(c.source_line_map[vim.fn.index(c.lines, string.rep("─", 24)) + 1], 2, "the root thematic break is rendered")
+  for _, source in ipairs {
+    { "- [k]:", "===", "===" },
+    { "> - [k]:", "> #guide", "#guide" },
+    { "- [k]:", "/live", "/live" },
+    { "- [k]:", "      ---", "---" },
+    { "[k]: ---", "***", "---" },
+  } do
+    eq(
+      link_texts(read(source[1], source[2])),
+      { { "Jump", source[3], 4 } },
+      "the first valid definition keeps its destination"
+    )
+  end
+end)
+
+test("standalone definitions respect explicit heading and thematic-break boundaries", function()
+  for _, marker in ipairs { "---", "***", "___", "#", "######" } do
+    local refs, consumed = markdown.parse_reference_links { "[k]:", marker, "", "[k]: #default" }
+    eq(refs.k, "#default", "standalone block leaves the next definition eligible")
+    eq(consumed, { [4] = true }, "only the effective definition owns its source row")
+  end
+  for _, destination in ipairs { "#frag", "/live", "#######", "    ---" } do
+    local refs, consumed = markdown.parse_reference_links { "[k]:", destination }
+    eq(refs.k, vim.trim(destination), "paragraph text can supply a standalone destination")
+    eq(consumed, { true, true }, "the destination owns both reference rows")
+  end
+end)
+
 test("only indentation left by a missing container keeps a new reference in the paragraph", function()
   local function check(source, publish)
     local candidate = #source

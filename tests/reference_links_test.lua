@@ -583,7 +583,7 @@ test("headings and thematic breaks interrupt unfinished reference definitions", 
 end)
 
 test("standalone definitions respect explicit heading and thematic-break boundaries", function()
-  for _, marker in ipairs { "---", "***", "___", "#", "######" } do
+  for _, marker in ipairs { "-", "--", "---", "===", "***", "___", "#", "######" } do
     local refs, consumed = markdown.parse_reference_links { "[k]:", marker, "", "[k]: #default" }
     eq(refs.k, "#default", "standalone block leaves the next definition eligible")
     eq(consumed, { [4] = true }, "only the effective definition owns its source row")
@@ -593,6 +593,67 @@ test("standalone definitions respect explicit heading and thematic-break boundar
     eq(refs.k, vim.trim(destination), "paragraph text can supply a standalone destination")
     eq(consumed, { true, true }, "the destination owns both reference rows")
   end
+end)
+
+test("standalone references and preview agree after a consumed definition", function()
+  for _, case in ipairs {
+    { { "    Call the duty officer.", "[route]: /night" }, false },
+    { { "    [route]: /night" }, true },
+    { { "\t[route]: /night" }, true },
+    { { "", "    [route]: /night" }, false },
+    { { "---", "[route]: /night" }, false },
+    { { "-", "[route]: /night" }, false },
+    { { "\t***", "[route]: /night" }, false },
+    { { "***", "[route]: /night" }, true },
+  } do
+    local source = { "[early]: /primary" }
+    vim.list_extend(source, case[1])
+    local night_row = #source
+    vim.list_extend(source, { "", "Read [Runbook][route].", "", "[route]: /fallback" })
+    local target = case[2] and "/night" or "/fallback"
+    local refs, consumed, ends = markdown.parse_reference_links(source)
+    eq(refs.route, target, "target after " .. vim.inspect(case[1]))
+    eq(consumed[night_row], case[2] or nil, "only a definition can own this row")
+    eq(ends[night_row], case[2] and night_row or nil, "definition ends use physical row numbers")
+    local links = link_texts(build(source))
+    eq(links[#links], { "Runbook", target, night_row + 2 }, "the preview opens the same target")
+  end
+end)
+
+test("standalone reference titles respect their list margin", function()
+  for _, case in ipairs {
+    { "===", "/operations" },
+    { "--", "/operations" },
+    { "---", "/fallback" },
+    { "-", "/fallback" },
+    { "  ===", "/fallback" },
+    { "    ===", "/fallback" },
+    { "      ===", "/operations" },
+    { "+", "/fallback" },
+    { "    1. Duty", "/fallback" },
+    { "    2. Duty", "/operations" },
+  } do
+    local source = {
+      '- [team]: /operations "After hours',
+      case[1],
+      'Contact local staff."',
+      "",
+      "Read [Runbook][team].",
+      "",
+      "[team]: /fallback",
+    }
+    local refs, _, ends = markdown.parse_reference_links(source)
+    eq(refs.team, case[2], "standalone title with " .. case[1])
+    eq(ends[1], case[2] == "/operations" and 3 or nil, "only the complete title consumes three rows")
+    local links = link_texts(build(source))
+    eq(links[#links], { "Runbook", case[2], 5 }, "the preview follows the same definition")
+  end
+  local source =
+    { "- [early]: /primary", "    1. Duty", "[team]: /night", "", "Read [Runbook][team].", "", "[team]: /fallback" }
+  local refs = markdown.parse_reference_links(source)
+  eq(refs.team, "/fallback", "the nested item's text opens a new paragraph")
+  local links = link_texts(build(source))
+  eq(links[#links], { "Runbook", "/fallback", 5 }, "the visible child retains the reference-looking text")
 end)
 
 test("only indentation left by a missing container keeps a new reference in the paragraph", function()

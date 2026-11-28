@@ -2581,7 +2581,7 @@ function Markdown.is_block_start(line, in_paragraph)
 end
 
 --- Strip only explicit containers; lazy quote continuation belongs to block parsing.
-local function reference_content(line, origin)
+local function reference_content(line, origin, item_margin)
   -- A heading or thematic break closes its paragraph, including any unfinished definition.
   if origin and (origin.setext_level or origin.reference_boundary) then return "", #origin.quote_columns, false end
   -- The source parser already removed every enclosing list and quote.
@@ -2601,16 +2601,37 @@ local function reference_content(line, origin)
   end
   if origin then return line, depth, false end
   -- Standalone callers can recognize only explicit markers in the supplied text.
+  local indent = line:match "^( *\t[ \t]*)"
+  if indent then line = string.rep(" ", fence_mod.indent_columns(indent, column)) .. line:sub(#indent + 1) end
   local prefix, gap, content = line:match "^( ? ? ?[-*+])([ \t]+)(.*)$"
   if not content and Markdown.list_marker_type(line) then
     prefix, gap, content = line:match "^( ? ? ?%d+[.)])([ \t]+)(.*)$"
   end
+  local new_margin
   if content then
     local width = fence_mod.indent_columns(gap, column + #prefix)
+    new_margin = #prefix + (width <= 4 and width or 1)
     line = string.rep(" ", width <= 4 and 0 or width - 1) .. content
   end
-  if Markdown.is_atx_or_thematic_break(line, column) then line = "" end
-  return line, depth, content ~= nil
+  local missing_margin = item_margin and #line:match "^ *" < item_margin
+  local block_line = item_margin and not missing_margin and line:sub(item_margin + 1) or line
+  local underline = Markdown.parse_setext_underline(block_line) and block_line
+  local paragraph_text = underline
+  local boundary = Markdown.is_atx_or_thematic_break(block_line, column)
+  if item_margin and not block_line:match "^    " then
+    local marker, _, _, child = Markdown.list_marker_type(block_line, not missing_margin)
+    if marker then
+      boundary = true
+      if not Markdown.is_block_start(child, false) then paragraph_text = child end
+    end
+  end
+  if missing_margin then
+    -- An omitted item margin permits lazy text, while an outside block ends the paragraph.
+    if boundary and underline then paragraph_text = nil end
+  else
+    boundary = boundary or underline ~= nil
+  end
+  return boundary and "" or line, depth, new_margin, paragraph_text
 end
 
 --- Parse definitions at paragraph starts, retaining input indices for consumption.
@@ -2627,14 +2648,17 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
   local first = 1
   while first <= #lines do
     local parts, starts = {}, {}
+    local standalone_text
     local first_src = src_indices and src_indices[first] or first
     local first_origin = origins and origins[first_src]
-    local _, depth = reference_content(lines[first], first_origin)
+    local _, depth, first_item = reference_content(lines[first], first_origin)
+    local item_margin = not first_origin and first_item
     local last, offset = first, 1
     while last <= #lines do
       local src = src_indices and src_indices[last] or last
       local origin = origins and origins[src]
-      local content, current_depth, item = reference_content(lines[last], origin)
+      local content, current_depth, item, paragraph_text =
+        reference_content(lines[last], origin, last > first and item_margin)
       if current_depth ~= depth or (last > first and item) then break end
       -- Normalized quotes can have identical spelling after leaving a list.
       -- Standalone callers have only the explicit markers checked above.
@@ -2651,6 +2675,12 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
           break
         end
       end
+      if paragraph_text then
+        standalone_text = standalone_text or {}
+        standalone_text[last] = paragraph_text
+      elseif content == "" then
+        item_margin = nil
+      end
       parts[#parts + 1], starts[#starts + 1] = content, offset
       offset = offset + #content + 1
       last = last + 1
@@ -2661,7 +2691,7 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
       local line = parts[row]
       local index = first + row - 1
       local origin = origins and origins[src_indices and src_indices[index] or index]
-      local follows_definition = origin and row > 1 and consumed[index - 1]
+      local follows_definition = row > 1 and consumed[index - 1]
       local label, destination, finish
       -- Fully matched paragraph rows discard indentation. A lazy row keeps
       -- the whitespace left after its last physical container prefix.
@@ -2678,8 +2708,11 @@ Markdown.parse_reference_links = function(lines, origins, src_indices, container
         until row > #parts or starts[row] > finish
         definition_ends[index] = first + row - 2
       else
+        -- A masked boundary can still leave visible text after the definition ends.
+        local remaining = standalone_text and standalone_text[index]
         paragraph = (origin and origin.continuation_depth == depth)
-          or not Markdown.is_block_start(line, paragraph or (follows_definition and line:match "^    "))
+          or (remaining ~= nil and (follows_definition or line ~= ""))
+          or not Markdown.is_block_start(remaining or line, paragraph or follows_definition)
         row = row + 1
       end
     end

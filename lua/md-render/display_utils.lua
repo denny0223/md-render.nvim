@@ -12,6 +12,35 @@ function M.usable_win_width(win)
   return math.max(1, vim.api.nvim_win_get_width(win) - (info and info.textoff or 0))
 end
 
+--- Center a picker grep hit on its rendered line.
+---@param win integer
+---@param line integer
+---@param content { source_line_map?: integer[], table_lines: table<integer, boolean>, html_table_owners?: table<integer, boolean> }
+function M.scroll_to_picker_line(win, line, content)
+  local map = content.source_line_map
+  if not map then return end
+  local target = 1
+  while target < #map and map[target] < line do
+    target = target + 1
+  end
+  -- A list marker or spacer can share the pipe-table header's physical line.
+  if not (content.html_table_owners and content.html_table_owners[line]) then
+    for row = target, #map do
+      if map[row] ~= line then break end
+      if content.table_lines[row - 1] then
+        target = row
+        break
+      end
+    end
+  end
+  target = math.min(target, vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win)))
+  local top = math.max(1, target - math.floor(vim.api.nvim_win_get_height(win) / 2))
+  vim.api.nvim_win_call(win, function()
+    vim.fn.winrestview { topline = top }
+  end)
+  vim.api.nvim_win_set_cursor(win, { target, 0 })
+end
+
 local function show_image_error(buf, ns, placement, reason)
   local count = vim.api.nvim_buf_line_count(buf)
   if placement.line >= count then return end

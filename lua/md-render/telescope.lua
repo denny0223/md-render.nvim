@@ -215,25 +215,10 @@ function M.previewer(opts)
           display_utils.apply_content_to_buffer(bufnr, ns, content)
 
           -- Scroll to the matched source line
-          if entry.lnum and content.source_line_map then
-            local target = #content.source_line_map
-            for i, sl in ipairs(content.source_line_map) do
-              if sl >= entry.lnum then
-                target = i
-                break
-              end
-            end
+          local line = entry.lnum
+          if line then
             vim.schedule(function()
-              if not still_current() then return end
-              local win_buf = vim.api.nvim_win_get_buf(winid)
-              local buf_lines = vim.api.nvim_buf_line_count(win_buf)
-              target = math.max(1, math.min(target, buf_lines))
-              local win_height = vim.api.nvim_win_get_height(winid)
-              local top = math.max(0, target - 1 - math.floor(win_height / 2))
-              vim.api.nvim_win_call(winid, function()
-                vim.fn.winrestview { topline = top + 1 }
-              end)
-              vim.api.nvim_win_set_cursor(winid, { target, 0 })
+              if still_current() then display_utils.scroll_to_picker_line(winid, line, content) end
             end)
           end
 

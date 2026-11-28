@@ -56,30 +56,6 @@ local function build_image_content(filepath, winid)
   }
 end
 
---- Scroll the preview window to the rendered line matching the given source line.
----@param winid integer
----@param pos? snacks.picker.Pos
----@param source_line_map? integer[]
-local function scroll_to_source_line(winid, pos, source_line_map)
-  if not pos or not source_line_map then return end
-  local lnum = pos[1]
-  local target = #source_line_map
-  for i, sl in ipairs(source_line_map) do
-    if sl >= lnum then
-      target = i
-      break
-    end
-  end
-  local buf_lines = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(winid))
-  target = math.max(1, math.min(target, buf_lines))
-  local win_height = vim.api.nvim_win_get_height(winid)
-  local top = math.max(0, target - 1 - math.floor(win_height / 2))
-  vim.api.nvim_win_call(winid, function()
-    vim.fn.winrestview { topline = top + 1 }
-  end)
-  vim.api.nvim_win_set_cursor(winid, { target, 0 })
-end
-
 --- Create a snacks.nvim picker preview function that renders Markdown via md-render.nvim.
 --- For image/video files, displays them via Kitty graphics protocol.
 --- For other non-Markdown files, falls back to snacks' default file previewer.
@@ -229,11 +205,16 @@ function M.preview(opts)
           end)
         end,
       })
-      last_render = { key = render_key(ctx, path), source_line_map = content.source_line_map }
+      last_render = {
+        key = render_key(ctx, path),
+        source_line_map = content.source_line_map,
+        table_lines = content.table_lines,
+        html_table_owners = content.html_table_owners,
+      }
     end
 
     -- Scroll to matched source line (always, even for same file with different position)
-    scroll_to_source_line(ctx.win, ctx.item.pos, last_render.source_line_map)
+    if ctx.item.pos then display_utils.scroll_to_picker_line(ctx.win, ctx.item.pos[1], last_render) end
   end
 end
 

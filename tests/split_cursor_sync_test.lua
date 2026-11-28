@@ -562,6 +562,62 @@ local function open_split(lines)
   return source, source_win, render_win, preview._toggle_sessions[source]
 end
 
+test("a definition moved to the footer leaves source navigation on the requested row", function()
+  local source, source_win, render_win, session = open_split {
+    "# Inspection",
+    "",
+    "Measurement [^t].",
+    "",
+    "[^t]: Monday night shift.",
+    "",
+    "## Route Plan",
+    "",
+    "> Location | Duty",
+    "> --- | ---",
+    "> Taipei | Ready",
+    "",
+    "Closing text.",
+  }
+  for _, hit in ipairs { { 9, "Location" }, { 11, "Taipei" }, { 5, "Monday" }, { 13, "Closing" } } do
+    local row = assert(render_line_of(session, hit[2]))
+    assert_eq(session:source_to_rendered(hit[1]), row, "source row for " .. hit[2])
+    vim.api.nvim_win_set_cursor(source_win, { hit[1], 0 })
+    session._sync_from_source(source_win)
+    assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], row, "split selects " .. hit[2])
+  end
+  cleanup(source, render_win)
+end)
+
+test("wrapped footnotes still point to their definitions and earlier HTML stays interpolated", function()
+  local source, source_win, render_win, session = open_split {
+    "Read [^first] and [^second].",
+    "",
+    "[^first]: Monday spare parts must go aboard before the last evening TAIL.",
+    "",
+    "<table>",
+    "<tr><th>Desk</th></tr>",
+    "<tr><td>Quay</td></tr>",
+    "</table>",
+    "",
+    "[^second]: Tuesday.",
+    "",
+    "Closing.",
+  }
+  local tail = assert(render_line_of(session, "TAIL"))
+  local first = assert(render_line_of(session, "Monday"))
+  assert_true(tail > first, "the first definition has multiple rendered fragments")
+  vim.api.nvim_win_set_cursor(render_win, { tail, 0 })
+  echo_from_render(session, render_win)
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], 3, "the last fragment belongs to the first definition")
+  local html = assert(render_line_of(session, "Quay"))
+  vim.api.nvim_win_set_cursor(render_win, { html, 0 })
+  echo_from_render(session, render_win)
+  local interpolated = math.floor(session:rendered_to_source_f(html) + 0.5)
+  assert_true(interpolated > 5 and interpolated <= 8, "the HTML table retains its interior source positions")
+  assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the HTML row follows interpolation")
+  cleanup(source, render_win)
+end)
+
 test("source navigation chooses a shared table header and preserves its active fragment", function()
   local source, source_win, render_win, session = open_split {
     "Dispatch",
@@ -616,9 +672,11 @@ test("both split cursors stay on the physical row of a wrapped pipe-table cell",
   cleanup(source)
 end)
 
-test("a converted HTML table keeps the interpolated cursor inside its source block", function()
-  local source, source_win, render_win, session = open_split {
+test("a converted HTML table keeps its source interpolation when a footnote moves to the footer", function()
+  local lines = {
     "# Handoff",
+    "",
+    "<!-- no definition -->",
     "",
     "<table>",
     "<tr><th>Team</th><th>Contact</th></tr>",
@@ -628,6 +686,7 @@ test("a converted HTML table keeps the interpolated cursor inside its source blo
     "",
     "After",
   }
+  local source, source_win, render_win, session = open_split(lines)
   local line = render_line_of(session, "Reserve")
   assert_true(session.content.table_lines[line - 1], "Reserve is displayed in a table")
   local interpolated = math.floor(session:rendered_to_source_f(line) + 0.5)
@@ -637,7 +696,18 @@ test("a converted HTML table keeps the interpolated cursor inside its source blo
   assert_eq(require("md-render.links").at(session.buf, session.ns, line - 1, col), "notes.md", "Reserve is a link")
   echo_from_render(session, render_win)
   assert_eq(vim.api.nvim_win_get_cursor(source_win)[1], interpolated, "the source cursor advances inside the HTML")
+  local projection = {}
+  for src = 5, 9 do
+    projection[src] = session:source_to_rendered_f(src)
+  end
   cleanup(source, render_win)
+
+  lines[3] = "[^shift]: Monday."
+  local with_note, _, note_win, note_session = open_split(lines)
+  for src = 5, 9 do
+    assert_eq(note_session:source_to_rendered_f(src), projection[src], "the HTML projection is stable at " .. src)
+  end
+  cleanup(with_note, note_win)
 end)
 
 test("a joined link keeps each label byte on its physical source line in a split", function()

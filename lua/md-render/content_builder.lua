@@ -79,6 +79,8 @@
 ---@field heading_starts table<integer, boolean> first rendered row of every heading (0-indexed)
 ---@field heading_labels? table<integer, string> complete outline labels keyed by first rendered row (0-indexed)
 ---@field heading_positions table<integer, {byte: integer, col: integer, length: integer}> heading byte ranges (1-indexed rows)
+---@field footnote_rows? table<integer, integer> rendered definition row indexed by physical source, both 1-based
+---@field reordered_footnote_start? integer first rendered footer row when definitions move out of source order
 ---@field footnote_anchors table<string, integer> anchor name → 0-indexed line number
 ---@field heading_anchors table<string, integer> heading slug → 0-indexed line number
 ---@field dynamic_media? boolean graphics support when media layout consulted it
@@ -100,6 +102,8 @@
 ---@field html_table_owners? table<integer, boolean>
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
+---@field footnote_rows? table<integer, integer> rendered definition row indexed by physical source, both 1-based
+---@field reordered_footnote_start? integer first rendered footer row when definitions move out of source order
 ---@field footnote_anchors table<string, integer>
 ---@field dynamic_media? boolean graphics support when media layout consulted it
 ---@field paragraph_rows table<integer, integer> first rendered row of each independently renderable paragraph, indexed by source row
@@ -192,6 +196,8 @@ function ContentBuilder:result()
     heading_labels = self.heading_labels,
     heading_positions = self.heading_positions,
     footnote_anchors = self.footnote_anchors,
+    footnote_rows = self.footnote_rows,
+    reordered_footnote_start = self.reordered_footnote_start,
     heading_anchors = heading_anchors,
     paragraph_rows = self.paragraph_rows,
     dynamic_media = self.dynamic_media,
@@ -5781,11 +5787,16 @@ function ContentBuilder:render_document(lines, opts)
   -- Render footnote section at end of document
   if not truncated and #footnote_defs > 0 then
     -- Separator
+    local footer_start = #self.lines + 1
     self:add_line(base_indent)
     add_horizontal_rule(base_indent)
 
+    self.footnote_rows = {}
     for _, def in ipairs(footnote_defs) do
-      self:set_source_line(def.source_line + source_line_offset)
+      local src = def.source_line + source_line_offset
+      if src < self._current_source_line then self.reordered_footnote_start = footer_start end
+      self.footnote_rows[src] = #self.lines + 1
+      self:set_source_line(src)
       local num = footnote_map[def.label]
       local prefix = base_indent .. to_superscript(num) .. " "
       local prefix_display_width = vim.api.nvim_strwidth(prefix)

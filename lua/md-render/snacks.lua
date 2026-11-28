@@ -209,6 +209,7 @@ function M.preview(opts)
         key = render_key(ctx, path),
         source_line_map = content.source_line_map,
         table_header_rows = content.table_header_rows,
+        footnote_rows = content.footnote_rows,
       }
     end
 

@@ -15,11 +15,13 @@ end
 --- Center a picker grep hit on its rendered line.
 ---@param win integer
 ---@param line integer
----@param content { source_line_map?: integer[], table_header_rows?: table<integer, integer> }
+---@param content { source_line_map?: integer[], table_header_rows?: table<integer, integer>, footnote_rows?: table<integer, integer> }
 function M.scroll_to_picker_line(win, line, content)
   local map = content.source_line_map
   if not map then return end
-  local target = content.table_header_rows and content.table_header_rows[line] or 1
+  local target = content.table_header_rows and content.table_header_rows[line]
+    or content.footnote_rows and content.footnote_rows[line]
+    or 1
   while target < #map and map[target] < line do
     target = target + 1
   end

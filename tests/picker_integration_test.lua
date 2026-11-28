@@ -33,7 +33,14 @@ end
 local table_file = "tests/fixtures/picker-table.md"
 local function assert_table_hits(winid, select_hit)
   vim.api.nvim_win_set_config(winid, { height = 1, width = 48 })
-  for _, hit in ipairs { { 3, "Report" }, { 4, "─" }, { 5, "Harbor" }, { 7, "Standalone" } } do
+  for _, hit in ipairs {
+    { 3, "Report" },
+    { 4, "─" },
+    { 5, "Harbor" },
+    { 7, "Standalone" },
+    { 9, "Monday" },
+    { 11, "Closing" },
+  } do
     select_hit(hit[1])
     local visible = vim.api.nvim_win_call(winid, function()
       return vim.fn.getline(vim.fn.line "w0")

@@ -733,7 +733,12 @@ function Session:get_sync_points()
   local points = {}
   if map and #map > 0 then
     local prev = nil
+    local footer = content.reordered_footnote_start
     for render_idx, src in ipairs(map) do
+      if render_idx == footer and #points > 0 then
+        -- A relocated footer has its own source targets. Keep the body's original interpolation.
+        content._body_sync_end = { last = #points, src = points[#points].src + 1, render = render_idx }
+      end
       if src ~= prev then
         table.insert(points, { src = src, render = render_idx })
         prev = src
@@ -748,12 +753,9 @@ function Session:get_sync_points()
   return points
 end
 
---- Find the largest `i` such that `pts[i][key] <= value` (binary search).
---- Returns `i = 1` if `value` is below all entries.
-local function bracket_index(pts, key, value)
-  local lo, hi = 1, #pts
-  if value < pts[1][key] then return 1 end
-  if value >= pts[hi][key] then return hi end
+--- Find the lower bracket for a value strictly between the caller's endpoints.
+local function bracket_index(pts, key, value, last)
+  local lo, hi = 1, last or #pts
   while lo + 1 < hi do
     local mid = math.floor((lo + hi) / 2)
     if pts[mid][key] <= value then
@@ -774,11 +776,18 @@ end
 function Session:source_to_rendered_f(src)
   local pts = self:get_sync_points()
   if #pts == 0 then return 1 end
+  local body_end = self.content._body_sync_end
+  if body_end then
+    local note = self.content.footnote_rows[src]
+    if note then return note end
+  end
+  local endpoint = body_end or pts[#pts]
   if src <= pts[1].src then return pts[1].render end
-  if src >= pts[#pts].src then return pts[#pts].render end
-  local i = bracket_index(pts, "src", src)
+  if src >= endpoint.src then return endpoint.render end
+  local last = body_end and body_end.last
+  local i = bracket_index(pts, "src", src, last and last + 1)
   local p1 = pts[i]
-  local p2 = pts[i + 1]
+  local p2 = i == last and body_end or pts[i + 1]
   if not p2 or p2.src == p1.src then return p1.render end
   local frac = (src - p1.src) / (p2.src - p1.src)
   return p1.render + frac * (p2.render - p1.render)
@@ -806,7 +815,9 @@ end
 ---@return integer  1-indexed rendered line
 function Session:source_to_rendered(src_line)
   local headers = self.content.table_header_rows
-  return headers and headers[src_line] or math.max(1, math.floor(self:source_to_rendered_f(src_line) + 0.5))
+  return headers and headers[src_line]
+    or self.content.footnote_rows and self.content.footnote_rows[src_line]
+    or math.max(1, math.floor(self:source_to_rendered_f(src_line) + 0.5))
 end
 
 local function link_source_at(content, rendered_line, col)
@@ -1795,7 +1806,10 @@ local function install_scroll_sync(session)
   end
 
   local function cursor_owner(row, col)
-    return link_source_at(session.content, row, col) or pipe_table_owner(row)
+    local content = session.content
+    local src = content.footnote_rows and content.source_line_map[row]
+    local note = src and content.footnote_rows[src]
+    return link_source_at(content, row, col) or pipe_table_owner(row) or (note and row >= note and src)
   end
 
   local function sync_from_source(source_win)
@@ -1812,12 +1826,14 @@ local function install_scroll_sync(session)
 
     local render_lines = vim.api.nvim_buf_line_count(session.buf)
     local header = session.content.table_header_rows and session.content.table_header_rows[source_cursor_line]
+    local note = session.content.footnote_rows and session.content.footnote_rows[source_cursor_line]
     local target_cursor = math.min(session:source_to_rendered(source_cursor_line), render_lines)
 
     -- A render cursor that maps back to the source line the user is on is
     -- already pointing at the same place; only the rounding differs.
     local function in_sync(render_line, col)
       if header then return pipe_table_owner(render_line) == source_cursor_line, col end
+      if note then return render_line >= note and cursor_owner(render_line, col) == source_cursor_line, col end
       local linked = link_source_at(session.content, render_line, col)
       local back = linked or pipe_table_owner(render_line) or session:rendered_to_source_f(render_line)
       back = math.min(math.max(back, 1), source_lines)

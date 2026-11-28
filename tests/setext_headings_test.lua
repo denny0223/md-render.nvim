@@ -342,6 +342,37 @@ test("indented text after a definition stays in the same physical paragraph", fu
   assert(vim.tbl_contains(content.lines, "Delivery [r]"), "the code displays its literal brackets")
 end)
 
+test("a Setext title uses the list role of its physical source", function()
+  for _, case in ipairs { { "2. Duty", "2-duty" }, { "- Duty", "--duty" }, { "- [x] Duty", "--x-duty" } } do
+    local content = build { "[rota]: handoff.md", "    " .. case[1], "Shift guide", "---", "", "Read [rota]." }
+    eq(headings(content), { { "## " .. case[1] .. " Shift guide", 2 } }, "a marker spelling can begin a title")
+    eq(content.source_line_map[Links.anchor_row("#" .. case[2] .. "-shift-guide", content) + 1], 2, "title anchor")
+    eq(content.link_metadata[1].url, "handoff.md", "the initial definition resolves")
+  end
+  local separate = build { "[rota]: handoff.md", "", "    2. Duty", "Shift guide", "---" }
+  eq(headings(separate), { { "## Shift guide", 4 } }, "an intervening blank permits indented code")
+end)
+
+test("a physical block in a quoted list ends before the next heading", function()
+  for _, rule in ipairs { "***", "_ _ _", "- - -" } do
+    local content = build { "> - [rota]: handoff.md", ">     " .. rule, ">   Shift guide", ">   ---" }
+    eq(headings(content), { { "│ ## Shift guide", 3 } }, "the recognized quoted rule ends before the title")
+    eq(content.source_line_map[content.heading_anchors["shift-guide"] + 1], 3, "the heading owns its source")
+  end
+end)
+
+test("an accepted quoted paragraph can begin with an indented fence spelling", function()
+  for _, marker in ipairs { "~~~", "```" } do
+    local function source(indent)
+      return { "> - [r]: /ok", ">   " .. indent .. marker .. "text", ">   Shift guide", ">   ---" }
+    end
+    local content = build(source "\t")
+    local title = assert(headings(content)[1])
+    eq({ title[1]:match "(## .*)$", title[2] }, { "## " .. marker .. "text Shift guide", 2 }, "quoted title")
+    eq(headings(build(source "")), {}, "a genuine fence owns the subsequent rows")
+  end
+end)
+
 test("quoted Setext underlines belong to the same list item as the heading", function()
   for _, case in ipairs { { "- > ---", 8 }, { "  > ---", 3 } } do
     local content =

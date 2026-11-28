@@ -2905,6 +2905,7 @@ local function join_paragraph_continuations(
         or is_fence
         or empty_list_item
         or line_origin.setext_level
+        or line_origin.reference_boundary
         or (is_block_start(block_line, in_paragraph) and not starts_list_item)
       then
         -- Flush accumulated paragraph
@@ -3714,7 +3715,7 @@ function ContentBuilder:render_document(lines, opts)
   end
 
   -- Only an accepted paragraph can own an underline in the same physical container.
-  local function setext_level(idx, content, depth)
+  local function setext_level(idx, depth)
     local src, next_src = src_indices[idx], src_indices[idx + 1]
     local sources, origin, next_origin = paragraph_sources[src], source_origins[src], source_origins[next_src]
     if
@@ -3726,7 +3727,7 @@ function ContentBuilder:render_document(lines, opts)
       or origin.html
       or next_origin.code
       or next_origin.html
-      or (not origin.continuation_depth and is_list_item(content))
+      or list_bases[src] ~= nil
       or (container_indents[src] or "") ~= (container_indents[next_src] or "")
       or #origin.quote_columns ~= #next_origin.quote_columns
       or origin.list_column ~= next_origin.list_column
@@ -4324,10 +4325,7 @@ function ContentBuilder:render_document(lines, opts)
       display_html = not literal_html
     end
 
-    local setext_rank = not in_code_block
-        and not in_callout_code_block
-        and setext_level(src_idx, quote_depth > 0 and quoted_content or line, quote_depth)
-      or nil
+    local setext_rank = not in_code_block and not in_callout_code_block and setext_level(src_idx, quote_depth) or nil
     if setext_rank then skip_next_line = true end
 
     -- Convert HTML headings <h1>-<h6> to markdown format
@@ -5060,7 +5058,7 @@ function ContentBuilder:render_document(lines, opts)
             skip = parse_atx_heading(lines[k]) ~= nil
             if not skip then skip = is_thematic_break(lines[k]) end
             if not skip then skip = lines[k]:match "^:::$" ~= nil end
-            if not skip then skip = setext_level(k, lines[k], #source_origins[src_indices[k]].quote_columns) ~= nil end
+            if not skip then skip = setext_level(k, #source_origins[src_indices[k]].quote_columns) ~= nil end
             break
           end
         end
@@ -5263,6 +5261,7 @@ function ContentBuilder:render_document(lines, opts)
           or (
             not in_callout_code_block
             and (not origin.code or origin.code_opener)
+            and origin.continuation_depth ~= quote_depth
             and fence_mod.opening(stripped, code_column, fence_containers[src_indices[src_idx]])
           )
         then

@@ -66,6 +66,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean> table rows (0-indexed) requiring intact borders
+---@field table_header_rows? table<integer, integer> first header row (1-based) when preceding output shares its source line
 ---@field html_table_owners? table<integer, boolean> source rows shared by a whole converted HTML table
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
@@ -95,6 +96,7 @@
 ---@field callout_folds MdRender.CalloutFold[]
 ---@field expandable_regions MdRender.ExpandableRegion[]
 ---@field table_lines table<integer, boolean>
+---@field table_header_rows? table<integer, integer>
 ---@field html_table_owners? table<integer, boolean>
 ---@field image_placements MdRender.ImagePlacement[]
 ---@field text_placements MdRender.TextPlacement[]
@@ -177,6 +179,7 @@ function ContentBuilder:result()
     callout_folds = self.callout_folds,
     expandable_regions = self.expandable_regions,
     table_lines = self.table_lines,
+    table_header_rows = self.table_header_rows,
     html_table_owners = self.html_table_owners,
     image_placements = self.image_placements,
     text_placements = self.text_placements,
@@ -627,6 +630,10 @@ local function add_parsed_table(self, parsed, indent, max_width, buf_dir, per_ro
   if not per_row_source then
     self.html_table_owners = self.html_table_owners or {}
     self.html_table_owners[saved_src_line] = true
+  elseif src_offsets[1] == 0 and self.source_line_map[base_line] == saved_src_line then
+    -- A list marker or spacer precedes the visible cells on the same physical line.
+    self.table_header_rows = self.table_header_rows or {}
+    self.table_header_rows[saved_src_line] = base_line + 1
   end
   for i = 1, #lines do
     if per_row_source and src_offsets and src_offsets[i] then

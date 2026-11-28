@@ -801,12 +801,12 @@ function Session:rendered_to_source_f(r)
   return p1.src + frac * (p2.src - p1.src)
 end
 
---- Integer-rounded `source_to_rendered_f`. Used by callers that need a
---- concrete render line (cursor placement, initial scroll).
+--- Concrete render row for a source cursor, including headers that follow a list marker.
 ---@param src_line integer 1-indexed source line
 ---@return integer  1-indexed rendered line
 function Session:source_to_rendered(src_line)
-  return math.max(1, math.floor(self:source_to_rendered_f(src_line) + 0.5))
+  local headers = self.content.table_header_rows
+  return headers and headers[src_line] or math.max(1, math.floor(self:source_to_rendered_f(src_line) + 0.5))
 end
 
 local function link_source_at(content, rendered_line, col)
@@ -1811,11 +1811,13 @@ local function install_scroll_sync(session)
     local src_bot_at_edge = source_botline >= source_lines
 
     local render_lines = vim.api.nvim_buf_line_count(session.buf)
-    local target_cursor = math.min(math.max(session:source_to_rendered_f(source_cursor_line), 1), render_lines)
+    local header = session.content.table_header_rows and session.content.table_header_rows[source_cursor_line]
+    local target_cursor = math.min(session:source_to_rendered(source_cursor_line), render_lines)
 
     -- A render cursor that maps back to the source line the user is on is
     -- already pointing at the same place; only the rounding differs.
     local function in_sync(render_line, col)
+      if header then return pipe_table_owner(render_line) == source_cursor_line, col end
       local linked = link_source_at(session.content, render_line, col)
       local back = linked or pipe_table_owner(render_line) or session:rendered_to_source_f(render_line)
       back = math.min(math.max(back, 1), source_lines)

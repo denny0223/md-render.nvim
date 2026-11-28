@@ -208,8 +208,7 @@ function M.preview(opts)
       last_render = {
         key = render_key(ctx, path),
         source_line_map = content.source_line_map,
-        table_lines = content.table_lines,
-        html_table_owners = content.html_table_owners,
+        table_header_rows = content.table_header_rows,
       }
     end
 

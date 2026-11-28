@@ -187,12 +187,12 @@ for _, state in ipairs { "x", "X", " ", "-" } do
     "# Release",
     "# Archive",
   }, function(s)
-    local marker = s:source_to_rendered(1)
+    local header = s:source_to_rendered(1)
+    local marker = header - 1
     local checkbox = require("md-render.icons").get_checkbox_icon(state)
     local byte = assert(s.content.lines[marker]:find(checkbox, 1, true)) - 1
     eq(links.at(s.buf, s.ns, marker - 1, byte), nil, "the checkbox has no link")
-    local header = marker + 1
-    eq(s.content.source_line_map[header], 1, "header and checkbox share their source")
+    eq(s.content.source_line_map[marker], 1, "checkbox shares the header source")
     eq(s.content.table_lines[header - 1], true, "task content opens a table")
     byte = assert(s.content.lines[header]:find("Release", 1, true)) - 1
     eq(#s.content.link_metadata, 1, "only Release has a link")
@@ -215,7 +215,7 @@ for _, header in ipairs { "> 5m", "<!--", "%%", "$$", "```md" } do
     "# After",
   }, function(s)
     local c = s.content
-    assert(c.lines[s:source_to_rendered(1) + 1]:find(header, 1, true), "visible header: " .. header)
+    assert(c.lines[s:source_to_rendered(1)]:find(header, 1, true), "visible header: " .. header)
     assert(c.table_lines[s:source_to_rendered(3) - 1], "body stays in the one-column table")
     eq(#c.link_metadata, 2, "only the retained body cell and following paragraph are linked")
     for i, expected in ipairs { { "#inside", 3, 7 }, { "#after", 5, 8 } } do
@@ -352,7 +352,7 @@ for _, kind in ipairs { "details", "callout" } do
   with_split(fold_source, function(s)
     vim.api.nvim_win_set_cursor(s.win, { s.content.callout_folds[1].header_line + 1, 0 })
     feed "zo"
-    local marker = s:source_to_rendered(header)
+    local marker = s:source_to_rendered(header) - 1
     assert(s.content.lines[marker]:find("•", 1, true), "the list marker is visible in the open fold")
     eq(s.content.source_line_map[marker + 1], header, "marker and table header share their source")
     assert(s.content.table_lines[marker], "table header follows its list marker")

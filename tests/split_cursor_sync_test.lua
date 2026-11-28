@@ -562,6 +562,30 @@ local function open_split(lines)
   return source, source_win, render_win, preview._toggle_sessions[source]
 end
 
+test("source navigation chooses a shared table header and preserves its active fragment", function()
+  local source, source_win, render_win, session = open_split {
+    "Dispatch",
+    "",
+    "> - Route north south east west TAIL | Lead",
+    ">   --- | ---",
+    ">   Banyan | Wren",
+  }
+  local first, tail = assert(render_line_of(session, "Route")), assert(render_line_of(session, "TAIL"))
+  assert_true(tail > first, "the header wraps to another row")
+  local marker = first - 1
+  assert_eq(session.content.source_line_map[marker], 3, "the marker shares the header source")
+  assert_eq(session:source_to_rendered(3), first, "opening the preview targets the header")
+  vim.api.nvim_win_set_cursor(source_win, { 3, 0 })
+  vim.api.nvim_win_set_cursor(render_win, { marker, 0 })
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win)[1], first, "source sync moves off the marker")
+  local position = { tail, session.content.lines[tail]:find("TAIL", 1, true) - 1 }
+  vim.api.nvim_win_set_cursor(render_win, position)
+  session._sync_from_source(source_win)
+  assert_eq(vim.api.nvim_win_get_cursor(render_win), position, "source sync keeps the reader's header fragment")
+  cleanup(source, render_win)
+end)
+
 test("both split cursors stay on the physical row of a wrapped pipe-table cell", function()
   local source, source_win, render_win, session = open_split {
     "# Handoff",

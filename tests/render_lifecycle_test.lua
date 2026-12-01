@@ -127,8 +127,8 @@ image.render_mermaid_async, image.ensure_png_async = render, ensure_png
 vim.fn.winrestview { topline = 1, lnum = 1 }
 
 -- Starting with no images must retain rebuild callbacks and the highlight namespace.
-local download, ready = image.download_async, 0
-image.download_async = function(_, callback)
+local download, ready = image.download_preview_async, 0
+image.download_preview_async = function(_, callback)
   callback(png)
 end
 state = display.update_images(
@@ -151,7 +151,7 @@ wait_for(function()
   return ready == 1
 end, "nil-state update lost on_ready")
 display.cleanup_images(state)
-image.download_async = download
+image.download_preview_async = download
 
 -- A failed conversion replaces indefinite Loading feedback and remains unmodified.
 image.ensure_png_async = function(_, callback)

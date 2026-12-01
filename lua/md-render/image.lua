@@ -399,20 +399,20 @@ function M.is_video_file(path)
   return VIDEO_EXTENSIONS[ext:lower()] == true
 end
 
---- Check if a file contains video content by examining magic bytes.
---- Detects MP4 (ftyp), WebM/MKV (EBML), AVI (RIFF+AVI).
+local function detect_video_ext(path)
+  local h = read_header(path, 12)
+  if not h or #h < 8 then return nil end
+  if h:sub(5, 8) == "ftyp" then return "mp4" end
+  if h:sub(1, 4) == "\x1A\x45\xDF\xA3" then return "webm" end -- WebM and Matroska share the EBML header.
+  if h:sub(1, 4) == "RIFF" and #h >= 12 and h:sub(9, 11) == "AVI" then return "avi" end
+  return nil
+end
+
+--- Check for MP4/M4V, WebM/MKV or AVI content from its header.
 ---@param path string
 ---@return boolean
 function M.is_video_content(path)
-  local h = read_header(path, 12)
-  if not h or #h < 8 then return false end
-  -- MP4/M4V: bytes 5-8 are "ftyp"
-  if h:sub(5, 8) == "ftyp" then return true end
-  -- WebM/MKV: starts with EBML header (0x1A45DFA3)
-  if h:byte(1) == 0x1A and h:byte(2) == 0x45 and h:byte(3) == 0xDF and h:byte(4) == 0xA3 then return true end
-  -- AVI: RIFF....AVI
-  if h:sub(1, 4) == "RIFF" and #h >= 12 and h:sub(9, 11) == "AVI" then return true end
-  return false
+  return detect_video_ext(path) ~= nil
 end
 
 local _video_dimensions_cache = {}
@@ -500,6 +500,43 @@ function M.video_dimensions_async(path, callback)
   end, callback)
 end
 
+-- Quotes, comments and processing instructions can contain the delimiters of a DOCTYPE's internal subset.
+local function svg_doctype_end(header, pos)
+  local in_subset = false
+  while true do
+    pos = header:find("[\"'<>%[%]]", pos)
+    if not pos then return nil end
+    local char = header:sub(pos, pos)
+    if char == '"' or char == "'" then
+      pos = header:find(char, pos + 1, true)
+    elseif header:sub(pos, pos + 3) == "<!--" then
+      pos = select(2, header:find("-->", pos + 4, true))
+    elseif header:sub(pos, pos + 1) == "<?" then
+      pos = select(2, header:find("?>", pos + 2, true))
+    elseif char == "[" then
+      in_subset = true
+    elseif char == "]" then
+      in_subset = false
+    elseif char == ">" and not in_subset then
+      return pos + 1
+    end
+    if not pos then return nil end
+    pos = pos + 1
+  end
+end
+
+local function svg_root_attributes(header)
+  if not header then return nil end
+  local pos = header:sub(1, 3) == "\239\187\191" and 4 or 1
+  while true do
+    pos = header:match("^%s*()", pos)
+    local after = header:match("^<%?.-%?>()", pos) or header:match("^<!%-%-.-%-%->()", pos)
+    if not after and header:match("^<!DOCTYPE%s+svg[%s%[>]", pos) then after = svg_doctype_end(header, pos) end
+    if not after then return header:match("^<svg%s(.-)>", pos) end
+    pos = after
+  end
+end
+
 ---@param path string
 ---@return integer? width, integer? height
 function M.image_dimensions(path)
@@ -509,8 +546,7 @@ function M.image_dimensions(path)
   if h:byte(1) == 0xFF and h:byte(2) == 0xD8 then return jpeg_dimensions(path) end
   if h:sub(1, 4) == "RIFF" then return webp_dimensions(path) end
   if h:sub(1, 3) == "GIF" then return gif_dimensions(path) end
-  local svg = read_header(path, 4096)
-  local attrs = svg and svg:match "<svg%s(.-)>"
+  local attrs = svg_root_attributes(read_header(path, 4096))
   if attrs then
     attrs = " " .. attrs
     local function dimension(name)
@@ -1288,74 +1324,131 @@ local function url_to_cache_path(url)
   return get_cache_dir() .. "/" .. hash .. "." .. ext
 end
 
+local function cache_file_size(path)
+  local stat = uv.fs_stat(path)
+  if stat and stat.type == "file" and stat.size > 0 then return stat.size end
+end
+
+-- An image download may have published this URL with its detected video extension.
+local function get_renamed_video(cache_path)
+  local stem = cache_path:match "^(.+)%.[^./]+$"
+  for _, ext in ipairs { "mp4", "webm", "avi" } do
+    local path = stem .. "." .. ext
+    if path ~= cache_path and cache_file_size(path) and M.is_video_content(path) then return path end
+  end
+  return nil
+end
+
+local function cacheable_image(path, size)
+  -- A PNG can report dimensions before its 33-byte signature and IHDR have even finished.
+  if size <= 33 and read_header(path, 4) == "\137PNG" then return false end
+  return M.image_dimensions(path)
+end
+
+local function readable_media(path)
+  local size = cache_file_size(path)
+  return size and (cacheable_image(path, size) or M.is_video_content(path))
+end
+
+-- nil means the synchronous scan ended before the atoms did. Only then does a native reader need an async probe.
+local function is_classic_quicktime(path, file_size)
+  if not file_size or file_size < 8 then return false end
+  local f = io.open(path, "rb")
+  if not f then return false end
+  local offset, found = 0, false
+  for i = 1, 64 do
+    if offset + 8 > file_size or not f:seek("set", offset) then break end
+    local header = f:read(16)
+    if not header or #header < 8 then break end
+    local size, header_size = be32(header, 1), 8
+    if size == 0 then
+      size = file_size - offset
+    elseif size == 1 then
+      if #header < 16 then break end
+      size, header_size = be32(header, 9) * 4294967296 + be32(header, 13), 16
+    end
+    if size < header_size or size > file_size - offset then break end
+    if header:sub(5, 8) == "moov" then
+      found = size > header_size
+      break
+    end
+    offset = offset + size
+    if i == 64 and offset + 8 <= file_size then found = nil end
+  end
+  f:close()
+  return found
+end
+
 --- Check if a URL is already cached (in-memory or on disk).
 ---@param url string
 ---@return string? cached_path
 function M.get_cached(url)
-  if _url_cache[url] and vim.fn.filereadable(_url_cache[url]) == 1 then
-    -- Validate cached file is a recognized image or video format
-    if M.image_dimensions(_url_cache[url]) or M.is_video_content(_url_cache[url]) then return _url_cache[url] end
-    -- Clear only our reference; a peer may have replaced these invalid bytes.
-    _url_cache[url] = nil
-    return nil
-  end
+  local remembered = _url_cache[url]
+  if remembered and readable_media(remembered) then return remembered end
+  _url_cache[url] = nil
   local cache_path = url_to_cache_path(url)
-  if vim.fn.filereadable(cache_path) == 1 then
-    -- Validate cached file is a recognized image or video format
-    if M.image_dimensions(cache_path) or M.is_video_content(cache_path) then
-      _url_cache[url] = cache_path
-      return cache_path
-    end
-    -- A successful download atomically replaces invalid cache files.
-    return nil
+  if cache_path ~= remembered and readable_media(cache_path) then
+    _url_cache[url] = cache_path
+    return cache_path
   end
-  -- Try video extensions (file may have been renamed by finalize_download)
-  local hash = cache_path:match "/([^/]+)%.[^.]+$"
-  if hash then
-    for _, ext in ipairs { "mp4", "webm", "avi" } do
-      local alt_path = get_cache_dir() .. "/" .. hash .. "." .. ext
-      if vim.fn.filereadable(alt_path) == 1 and M.is_video_content(alt_path) then
-        _url_cache[url] = alt_path
-        return alt_path
-      end
-    end
-  end
-  return nil
+  _url_cache[url] = get_renamed_video(cache_path)
+  return _url_cache[url]
 end
 
---- Detect video format from magic bytes and return the correct extension.
----@param path string
----@return string? ext  "mp4", "webm", or "avi"
-local function detect_video_ext(path)
-  local h = read_header(path, 12)
-  if not h or #h < 8 then return nil end
-  if h:sub(5, 8) == "ftyp" then return "mp4" end
-  if h:byte(1) == 0x1A and h:byte(2) == 0x45 and h:byte(3) == 0xDF and h:byte(4) == 0xA3 then return "webm" end
-  if h:sub(1, 4) == "RIFF" and #h >= 12 and h:sub(9, 11) == "AVI" then return "avi" end
+-- A video and its poster may share a URL. Picking the movie must leave the poster's remembered path alone.
+local function cached_video(url, allow_classic)
+  local cache_path = url_to_cache_path(url)
+  local size = cache_file_size(cache_path)
+  if size and M.is_video_content(cache_path) then return cache_path end
+  local video = get_renamed_video(cache_path)
+  if video then return video end
+  if size and cacheable_image(cache_path, size) then return cache_path end
+  if size and allow_classic then
+    local classic = is_classic_quicktime(cache_path, size)
+    if classic then return cache_path end
+    if classic == nil then
+      local dimensions = _video_dimensions_cache[cache_path]
+      if dimensions and dimensions.signature == video_signature(cache_path) then
+        return dimensions[1] and cache_path or nil
+      end
+      return nil, cache_path
+    end
+  end
   return nil
 end
 
 --- Validate completed output, then atomically publish it. Never remove a peer's cache entry.
----@param url string
+---@async
 ---@param output string private staging path
 ---@param cache_path string
----@param video boolean skip image header validation for explicit video downloads
+---@param validate_media boolean ordinary media readers use the detected extension and exclude classic QuickTime
 ---@return string? path  nil when the download is not usable
 ---@return string? detail for :messages
 ---@return string? reason for the image placeholder
-local function finalize_download(url, output, cache_path, video)
+---@return "native_format"? a native video reader can accept these bytes
+local function finalize_download(output, cache_path, validate_media)
   local stat = uv.fs_stat(output)
   if not stat or stat.type ~= "file" then return nil, "download produced no file", "no file downloaded" end
   if stat.size == 0 then return nil, "download produced an empty file", "empty file" end
-  if not video and not M.image_dimensions(output) then
-    -- Check if it's a video with wrong extension
+  local dimensions
+  if not cacheable_image(output, stat.size) then
     local video_ext = detect_video_ext(output)
-    if not video_ext then return nil, "downloaded content is not a supported image or video", "unsupported media" end
-    cache_path = cache_path:gsub("%.[^./]+$", "." .. video_ext)
+    if not video_ext then
+      local detail = "downloaded content is not a supported image or video"
+      local classic = is_classic_quicktime(output, stat.size)
+      if classic == nil then
+        classic = async.await(2, M.video_dimensions_async, output) ~= nil
+        dimensions, _video_dimensions_cache[output] = _video_dimensions_cache[output], nil
+      end
+      if not classic then return nil, detail, "unsupported media" end
+      if validate_media then return nil, detail, "unsupported media", "native_format" end
+    elseif validate_media then
+      cache_path = cache_path:gsub("%.[^./]+$", "." .. video_ext)
+    end
   end
   local installed, err = uv.fs_rename(output, cache_path)
   if installed then
-    _url_cache[url] = cache_path
+    if dimensions then _video_dimensions_cache[cache_path] = dimensions end
     return cache_path
   end
   return nil, "could not publish downloaded media to the cache: " .. tostring(err), "cache write failed"
@@ -1405,11 +1498,11 @@ local function known_curl_failure(transfer)
 end
 
 --- Keep partial built-in and custom output invisible to cache readers.
-local function download_file(url, cache_path, video)
+local function download_file(url, cache_path, video, validate_media)
   local nonce = vim.fn.sha256(vim.fn.tempname()):sub(1, 16)
   local output = cache_path:gsub("(%.[^./]+)$", "." .. nonce .. "%1")
   local exception_reason
-  local ok, path, detail, reason = pcall(function()
+  local ok, path, detail, reason, recovery = pcall(function()
     local taken, arrived = custom_download(url, output)
     if taken then
       if not arrived then return nil, "custom media downloader reported failure" end
@@ -1419,81 +1512,163 @@ local function download_file(url, cache_path, video)
       if transfer.code ~= 0 then
         local reason = known_curl_failure(transfer)
         local detail = tool_failure("curl", transfer, "could not download media", nil, reason or "no error details")
-        return nil, detail, reason or ("curl exit %d"):format(transfer.code)
+        local larger_limit = not video and transfer.code == 63 and "video_limit" or nil
+        return nil, detail, reason or ("curl exit %d"):format(transfer.code), larger_limit
       end
     end
     exception_reason = "could not cache download"
-    return finalize_download(url, output, cache_path, video)
+    return finalize_download(output, cache_path, validate_media)
   end)
   os.remove(output)
   if not ok then
     notify_failure("media download failed: " .. tostring(path), vim.log.levels.ERROR)
     path, reason = nil, exception_reason
+  elseif detail and recovery then
+    return path, reason, video, recovery, { detail = detail }
   elseif detail then
     notify_failure(detail)
   end
-  if reason then return nil, reason end
+  return path, reason, video
+end
+
+--- Check the native video's cache, including classic QuickTime files.
+---@param url string
+---@return string? cached_path
+function M.get_video_cached(url)
+  local path = cached_video(url, true)
   return path
+end
+
+local function download_key(url, video)
+  return video and "video:" .. url or url
+end
+
+local function download_error(url, video, failures, preview)
+  local key = download_key(url, video)
+  if preview then
+    local joined = failures["preview:" .. key]
+    if joined ~= nil then return joined end
+  end
+  return failures[key]
+end
+
+local function clear_download_error(url, video, failures, get_cached)
+  local key = download_key(url, video)
+  local joined = "preview:" .. key
+  if (failures[key] ~= nil or failures[joined] ~= nil) and get_cached(url) then
+    failures[key], failures[joined] = nil, nil
+  end
+end
+
+local function request_download(url, video, callback, failures, validate_media, preview)
+  if not M.is_url(url) or (not video and M.is_badge_url(url)) then
+    callback(nil)
+    return
+  end
+  local function check_cache(done)
+    if not video then return done(M.get_cached(url)) end
+    -- Both preview backends can play a movie that the native reader already published.
+    local path, pending = cached_video(url, not validate_media or (preview and preview.backend == "snacks"))
+    if not pending then return done(path) end
+    M.video_dimensions_async(pending, function()
+      local checked = cached_video(url, true)
+      done(checked, true)
+    end)
+  end
+  local function deliver(path, reason)
+    if not path and reason then return callback(nil, reason) end
+    callback(path)
+  end
+  local function finish(path, reason, producer_video, recovery, notice)
+    local retry_video = preview
+      and video
+      and (recovery == "video_limit" or (recovery == "native_format" and not validate_media))
+    local function settle(resolved)
+      if failures and resolved and next(failures) then
+        -- A shared result may be usable as a video but not as an image.
+        clear_download_error(url, false, failures, M.get_cached)
+        clear_download_error(url, true, failures, M.get_video_cached)
+      end
+      if not resolved and retry_video and (not preview.is_current or preview.is_current()) then
+        -- A classic movie still leaves the strict reader's format error in :messages.
+        notice.detail = recovery == "native_format" and reason or nil
+        -- A strict video producer can reject classic QuickTime even with the larger limits.
+        if failures and producer_video then failures[download_key(url, true)] = nil end
+        return request_download(url, true, callback, failures, validate_media, preview)
+      end
+      if not notice then return deliver(resolved, reason) end
+      if resolved then notice.detail = nil end
+      -- Let every waiter claim recovery before a diagnostic or a caller can interrupt the UI.
+      vim.schedule(function()
+        local detail = notice.detail
+        notice.detail = nil
+        if detail then notify_failure(detail) end
+        deliver(resolved, reason)
+      end)
+    end
+    if not failures or path or producer_video == nil then return settle(path) end
+    local producer_key = download_key(url, producer_video)
+    failures[producer_key], failures["preview:" .. producer_key] = reason or false, nil
+    if preview and video ~= producer_video then
+      -- A preview replays a transfer it joined; explicit requests keep their own mode's result.
+      local joined = "preview:" .. download_key(url, video)
+      if retry_video then
+        failures[joined] = nil
+      else
+        failures[joined] = reason or false
+      end
+    end
+    -- Another Neovim may have published the file while this request was pending.
+    return check_cache(settle)
+  end
+  return check_cache(function(cached, probed)
+    if cached then return finish(cached) end
+    if probed and preview and preview.is_current and not preview.is_current() then return deliver(nil) end
+    local cache_path = url_to_cache_path(url)
+    -- A peer's pending download can replace this preview's earlier failure.
+    if failures and not _in_flight[cache_path] then
+      local reason = download_error(url, video, failures, preview)
+      if reason ~= nil then return finish(nil, reason) end
+    end
+    shared_work(cache_path, function()
+      return download_file(url, cache_path, video, validate_media)
+    end, finish)
+  end)
 end
 
 --- Download a URL to a local file asynchronously.
 ---@param url string
 ---@param callback fun(path: string?, reason?: string)  local path on success, optional short reason on failure
-function M.download_async(url, callback)
-  if not M.is_url(url) or M.is_badge_url(url) then
-    callback(nil)
-    return
-  end
-
-  local cached = M.get_cached(url)
-  if cached then
-    callback(cached)
-    return
-  end
-
-  local cache_path = url_to_cache_path(url)
-
-  shared_work(cache_path, function()
-    return download_file(url, cache_path, false)
-  end, callback)
+---@param failures? table<string, string|false> failures for the current preview source
+function M.download_async(url, callback, failures)
+  request_download(url, false, callback, failures, true)
 end
 
---- Check if a video URL is already cached (in-memory or on disk).
---- Unlike get_cached(), this does not validate with image_dimensions().
+--- Fetch a preview placement, preserving the native video's wider supported formats.
 ---@param url string
----@return string? cached_path
-function M.get_video_cached(url)
-  local current = _url_cache[url] and uv.fs_stat(_url_cache[url])
-  if current and current.type == "file" and current.size > 0 then return _url_cache[url] end
-  local cache_path = url_to_cache_path(url)
-  local stat = uv.fs_stat(cache_path)
-  if stat and stat.type == "file" and stat.size > 0 then
-    _url_cache[url] = cache_path
-    return cache_path
-  end
-  return nil
+---@param callback fun(path: string?, reason?: string)
+---@param failures table<string, string|false> failures for the current preview source
+---@param video? boolean use the video transfer limits
+---@param opts? {backend?: "kitty"|"snacks", is_current?: fun(): boolean}
+function M.download_preview_async(url, callback, failures, video, opts)
+  opts = opts or {}
+  request_download(url, video == true, callback, failures, not (video and opts.backend == "kitty"), opts)
 end
 
---- Download a video URL to a local file asynchronously.
---- Unlike download_async(), this uses larger limits and skips image_dimensions validation.
+--- Return a settled error that can be painted while unrelated producers are busy.
+---@param get_cached fun(url: string): string? the placement's cache lookup
+---@return string|false|nil reason  false for a failure without a diagnostic
+function M.preview_download_error(url, failures, video, get_cached)
+  local reason = download_error(url, video, failures, true)
+  if reason ~= nil and not _in_flight[url_to_cache_path(url)] and not get_cached(url) then return reason end
+end
+
+--- Download a video using its larger limits and native format support, including classic QuickTime.
 ---@param url string
----@param callback fun(path: string?, reason?: string)  local path on success, optional short reason on failure
-function M.download_video_async(url, callback)
-  if not M.is_url(url) then
-    callback(nil)
-    return
-  end
-  local cached = M.get_video_cached(url)
-  if cached then
-    callback(cached)
-    return
-  end
-
-  local cache_path = url_to_cache_path(url)
-
-  shared_work(cache_path, function()
-    return download_file(url, cache_path, true)
-  end, callback)
+---@param callback fun(path: string?, reason?: string)
+---@param failures? table<string, string|false> failures for the current preview source
+function M.download_video_async(url, callback, failures)
+  request_download(url, true, callback, failures, false)
 end
 
 --- Resolve an image source to a local file path (cache-only for URLs).

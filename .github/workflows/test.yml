@@ -248,6 +248,7 @@ jobs:
           for test in tests/snacks_*_test.lua tests/image_view_lifecycle_test.lua tests/picker_integration_test.lua; do
             nvim --headless -u NONE --noplugin -l "$test" 2>&1 | tee "$MD_RENDER_CI_RESULTS/$(basename "$test").log" || result=1
           done
+          python3 tests/download_integration_test.py --require-snacks 2>&1 | tee "$MD_RENDER_CI_RESULTS/snacks-video-cache.log" || result=1
           exit "$result"
       - name: Run real Telescope integration
         id: telescope_integration

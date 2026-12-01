@@ -68,7 +68,7 @@ function M.previewer(opts)
 
   ---@type MdRender.ImageState?
   local image_state = nil
-  local last_filepath = nil
+  local source
   -- Debounce the entire preview render (file read, markdown build, image setup)
   -- so rapid j/k navigation in the picker never blocks on heavy files. Old
   -- images are torn down immediately on selection change; the new content
@@ -80,39 +80,44 @@ function M.previewer(opts)
   -- aborts if a newer selection arrived during the yield.
   local generation = 0
 
-  local function cancel_render_timer()
+  local function stop_render()
+    generation = generation + 1
     if render_timer then
       pcall(render_timer.stop, render_timer)
       pcall(render_timer.close, render_timer)
       render_timer = nil
     end
+    if image_state then
+      require("md-render.display_utils").cleanup_images(image_state)
+      image_state = nil
+    end
   end
 
-  return previewers.new_buffer_previewer {
+  local function clear_selection()
+    stop_render()
+    source = nil
+  end
+
+  local previewer = previewers.new_buffer_previewer {
     title = "Markdown Preview",
     define_preview = function(self, entry)
+      stop_render()
       local filepath = entry.path or entry.filename
-      if not filepath then return end
+      if not filepath then
+        source = nil
+        return
+      end
 
-      -- Telescope can replace the scratch buffer for another hit in the same file.
+      -- Grep hits in one file share download failures, even when Telescope creates a new preview buffer.
+      if not source or source.path ~= filepath then source = { path = filepath } end
+
       local display_utils = require "md-render.display_utils"
       local bufnr = self.state.bufnr
       local winid = self.state.winid
-
-      -- Tear down old image state synchronously so the previous file's
-      -- images vanish immediately (no stale overlay during the debounce).
-      cancel_render_timer()
-      if image_state then
-        display_utils.cleanup_images(image_state)
-        image_state = nil
-      end
-      last_filepath = filepath
-      generation = generation + 1
       local my_gen = generation
 
       local function still_current()
         return my_gen == generation
-          and filepath == last_filepath
           and vim.api.nvim_win_is_valid(winid)
           and vim.api.nvim_buf_is_valid(bufnr)
           and vim.api.nvim_win_get_buf(winid) == bufnr
@@ -127,6 +132,21 @@ function M.previewer(opts)
         render_timer = nil
         if not still_current() then return end
 
+        local function preview_file()
+          require("telescope.config").values.buffer_previewer_maker(filepath, bufnr, {
+            bufname = self.state.bufname,
+            winid = winid,
+            callback = function(buf)
+              if entry.lnum and still_current() then
+                pcall(vim.api.nvim_buf_call, buf, function()
+                  pcall(vim.api.nvim_win_set_cursor, 0, { entry.lnum, 0 })
+                  vim.cmd "normal! zz"
+                end)
+              end
+            end,
+          })
+        end
+
         local is_markdown = filepath:match "%.md$" or filepath:match "%.markdown$"
 
         if not is_markdown then
@@ -136,53 +156,40 @@ function M.previewer(opts)
             vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, img_content.lines)
             vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
             display_utils.apply_content_to_buffer(bufnr, ns, img_content)
-            -- Yield before image setup so the picker can absorb pending keys.
+            -- A picker or another preview can reuse this scratch while the terminal is preparing the file.
+            local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+            local function owns_media()
+              return still_current() and vim.api.nvim_buf_get_changedtick(bufnr) == tick
+            end
             vim.schedule(function()
-              if not still_current() then return end
-              image_state = display_utils.setup_images(winid, img_content, ns)
+              if not owns_media() then return end
+              image_state = display_utils.setup_images(winid, img_content, ns, { buf = bufnr, is_current = owns_media })
             end)
             return
           end
 
-          -- Fall back to telescope's default file previewer
-          last_filepath = nil
-          local conf = require("telescope.config").values
-          conf.buffer_previewer_maker(filepath, bufnr, {
-            bufname = self.state.bufname,
-            winid = winid,
-            callback = function(buf)
-              if entry.lnum then
-                pcall(vim.api.nvim_buf_call, buf, function()
-                  pcall(vim.api.nvim_win_set_cursor, 0, { entry.lnum, 0 })
-                  vim.cmd "normal! zz"
-                end)
-              end
-            end,
-          })
-          return
+          return preview_file()
         end
 
-        -- Limit source lines to prevent UI freeze on very large Markdown files.
-        local MAX_PREVIEW_LINES = 500
-        local lines = vim.fn.readfile(filepath, "", MAX_PREVIEW_LINES)
-        if not lines or #lines == 0 then return end
-
-        -- If the target line is beyond the rendered range, fall back to
-        -- telescope's default previewer (raw markdown with line navigation).
-        if entry.lnum and entry.lnum > MAX_PREVIEW_LINES then
-          last_filepath = nil
-          local conf = require("telescope.config").values
-          conf.buffer_previewer_maker(filepath, bufnr, {
-            bufname = self.state.bufname,
-            winid = winid,
-            callback = function(buf)
-              pcall(vim.api.nvim_buf_call, buf, function()
-                pcall(vim.api.nvim_win_set_cursor, 0, { entry.lnum, 0 })
-                vim.cmd "normal! zz"
-              end)
-            end,
-          })
+        local stat = vim.uv.fs_stat(filepath)
+        if not stat or stat.type ~= "file" then
+          source = nil
+          -- Telescope lists directories and handles missing entries. Opening pipes and devices can block.
+          if not stat or stat.type == "directory" then preview_file() end
           return
+        end
+        -- Telescope's raw preview can navigate to matches beyond the rendered line limit.
+        local MAX_PREVIEW_LINES = 500
+        if entry.lnum and entry.lnum > MAX_PREVIEW_LINES then return preview_file() end
+        local ok, lines = pcall(vim.fn.readfile, filepath, "", MAX_PREVIEW_LINES)
+        if not ok then
+          source = nil
+          return preview_file()
+        end
+        if #lines == 0 then return end
+        local version = { stat.dev, stat.ino, stat.size, stat.mtime, stat.ctime }
+        if not vim.deep_equal(source.version, version) then
+          source.version, source.failed_downloads = version, {}
         end
 
         require("md-render").setup_highlights()
@@ -228,6 +235,8 @@ function M.previewer(opts)
             if not still_current() then return end
             image_state = display_utils.setup_images(winid, content, ns, {
               buf = bufnr,
+              failed_downloads = source.failed_downloads,
+              is_current = still_current,
               build_content = function()
                 return vim.api.nvim_buf_call(bufnr, function()
                   return preview.build_content(lines, build_opts)
@@ -238,16 +247,24 @@ function M.previewer(opts)
         end)
       end, RENDER_DEBOUNCE_MS)
     end,
-    teardown = function()
-      generation = generation + 1
-      cancel_render_timer()
-      if image_state then
-        require("md-render.display_utils").cleanup_images(image_state)
-        image_state = nil
-      end
-      last_filepath = nil
-    end,
+    teardown = clear_selection,
   }
+  local preview = previewer.preview
+  local previous_win
+  function previewer:preview(entry, status)
+    -- After a narrow layout closes the pane, Telescope keeps using the old window until bufnr is cleared.
+    local pane = status.layout and status.layout.preview
+    local win = pane and pane.winid or status.preview_win
+    if self.state and previous_win ~= win then self.state.bufnr = nil end
+    previous_win = win
+    if not entry then
+      clear_selection()
+      -- On resume Telescope may still point to the empty buffer it deleted at teardown.
+      if self._empty_bufnr and not vim.api.nvim_buf_is_valid(self._empty_bufnr) then self._empty_bufnr = nil end
+    end
+    return preview(self, entry, status)
+  end
+  return previewer
 end
 
 return M

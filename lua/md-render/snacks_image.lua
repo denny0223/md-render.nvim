@@ -3,6 +3,7 @@ local M = {}
 local image = require "md-render.image"
 local async = require "md-render.async"
 local permits = async.semaphore(2)
+local state_serial = 0
 
 -- Keep Snacks' placement/transport lifecycle; Kitty cycles frames itself.
 function M.animate(img, frames, playing)
@@ -92,15 +93,10 @@ function M.animate(img, frames, playing)
   if img.sent then img:on_send() end
 end
 
--- Snacks interprets $variables and #page= before opening local sources. Its
--- public constructors have no literal-path option, so isolate those names in
--- per-process aliases; keep the document's original path for navigation.
-local aliases, alias_dir = {}, nil
-local function literal_source(path)
-  if not path:find("$", 1, true) and not path:find("#page=", 1, true) then return path end
+local function file_key(path)
   local stat = vim.uv.fs_stat(path)
   if not stat then return nil end
-  local key = vim.fn.sha256(table.concat({
+  return vim.fn.sha256(table.concat({
     path,
     stat.ino,
     stat.size,
@@ -109,6 +105,15 @@ local function literal_source(path)
     stat.ctime.sec,
     stat.ctime.nsec,
   }, ":"))
+end
+
+-- Snacks interprets $variables and #page= before opening local sources.
+-- A versioned alias also lets a repaired file bypass its old failed conversion.
+local aliases, alias_dir = {}, nil
+local function literal_source(path, key)
+  if not key and not path:find("$", 1, true) and not path:find("#page=", 1, true) then return path end
+  key = key or file_key(path)
+  if not key then return nil end
   if aliases[key] and vim.uv.fs_stat(aliases[key]) then return aliases[key] end
   if not alias_dir then
     local dir = vim.fn.tempname()
@@ -126,6 +131,20 @@ local function literal_source(path)
   if not vim.uv.fs_symlink(path, alias) and not vim.uv.fs_copyfile(path, alias) then return nil end
   aliases[key] = alias
   return alias
+end
+
+local function new_placement(buf, path, opts)
+  local source = literal_source(path)
+  if not source then return end
+  local object = Snacks.image.placement.new(buf, source, opts)
+  if source ~= path or not object.img:failed() then return object end
+  -- A cached conversion can have read older bytes before this placement joined it.
+  -- Snacks shares the result for this file version, including another failure.
+  local key = file_key(path)
+  if not key then return object end
+  object:close()
+  local alias = literal_source(path, key)
+  if alias then return Snacks.image.placement.new(buf, alias, opts) end
 end
 
 function M.supported()
@@ -147,15 +166,18 @@ function M.supported()
 end
 
 local function stop_timer(state)
-  if not state.timer then return end
-  state.timer:stop()
-  if not state.timer:is_closing() then state.timer:close() end
-  state.timer = nil
+  local timer = state._rebuild_timer
+  state._rebuild_timer = nil
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
 end
 
 function M.cleanup(state)
   if not state or state.closed then return end
   state.closed = true
+  require("md-render.display_utils").clear_image_errors(state)
   stop_timer(state)
   for _, placement in pairs(state.objects) do
     placement:close()
@@ -163,22 +185,27 @@ function M.cleanup(state)
   pcall(vim.api.nvim_del_augroup_by_id, state.group)
 end
 
+local function owns_buffer(state)
+  return vim.api.nvim_buf_is_valid(state.buf)
+    and vim.api.nvim_win_is_valid(state.win)
+    and vim.api.nvim_win_get_buf(state.win) == state.buf
+    and (not state.opts.is_current or state.opts.is_current())
+end
+
 function M.update(state, content)
   if state.closed then return state end
-  if not vim.api.nvim_win_is_valid(state.win) or vim.api.nvim_win_get_buf(state.win) ~= state.buf then
+  if not owns_buffer(state) then
     M.cleanup(state)
     return state
   end
   state.content = content
   if not state.transport_ready then return state end
   state.revision = state.revision + 1
+  local display = require "md-render.display_utils"
+  display.clear_image_errors(state)
   local revision = state.revision
   local function current()
-    return not state.closed
-      and revision == state.revision
-      and vim.api.nvim_buf_is_valid(state.buf)
-      and vim.api.nvim_win_is_valid(state.win)
-      and vim.api.nvim_win_get_buf(state.win) == state.buf
+    return not state.closed and revision == state.revision and owns_buffer(state)
   end
   stop_timer(state)
   state.placements = content.image_placements or {}
@@ -190,22 +217,24 @@ function M.update(state, content)
   state.objects = {}
   local function ready()
     stop_timer(state)
-    state.timer = vim.defer_fn(function()
-      state.timer = nil
+    state._rebuild_timer = vim.defer_fn(function()
+      state._rebuild_timer = nil
       if not current() then return end
       if state.opts.on_ready then
         state.opts.on_ready()
       elseif state.opts.build_content then
         local fresh = state.opts.build_content()
-        local display = require "md-render.display_utils"
         local modifiable = vim.bo[state.buf].modifiable
         vim.bo[state.buf].modifiable = true
         vim.api.nvim_buf_clear_namespace(state.buf, state.ns, 0, -1)
+        state.applying_content = true
         display.apply_content_to_buffer(state.buf, state.ns, fresh)
+        state.applying_content = nil
         vim.bo[state.buf].modifiable, vim.bo[state.buf].modified = modifiable, false
-        M.update(state, fresh)
         if state.opts.on_content_applied then state.opts.on_content_applied(fresh) end
+        M.update(state, fresh)
       else
+        -- Bare embeddings keep their existing buffer rows.
         M.update(state, content)
       end
     end, 100)
@@ -221,23 +250,26 @@ function M.update(state, content)
         height = p.rows,
       }
       local function place(path, frames)
-        local source = literal_source(path)
-        if not source then
-          require("md-render.display_utils").show_image_error(state.buf, state.ns, p)
+        local object = new_placement(state.buf, path, opts)
+        if not object then
+          display.show_image_error(state.buf, state.ns, p, nil, state.error_marks)
           vim.notify_once("md-render: image source could not be prepared; check the file path", vim.log.levels.WARN)
           return
         end
-        local object = Snacks.image.placement.new(state.buf, source, opts)
         state.objects[idx] = object
         local original_error, reported = object.error, false
         object.error = function(self)
           if not current() or self.closed or state.objects[idx] ~= self or reported then return end
           reported = true
           original_error(self)
-          require("md-render.display_utils").show_image_error(state.buf, state.ns, p)
+          display.show_image_error(state.buf, state.ns, p, nil, state.error_marks)
           local reason = self.img._convert and self.img._convert:error() or "image conversion failed"
           if vim.fn.executable "magick" ~= 1 and vim.fn.executable "identify" ~= 1 then
             reason = "install ImageMagick 7 (magick) on Neovim's PATH"
+          elseif self.img.src and self.img.src ~= path then
+            reason = tostring(reason):gsub(vim.pesc(self.img.src), function()
+              return path
+            end)
           end
           reason = vim.fn.strcharpart(tostring(reason):gsub("%c", " "), 0, 240)
           vim.notify_once(
@@ -285,6 +317,8 @@ function M.update(state, content)
       -- Shared producers outlive their callers. Keep the permit until their
       -- callback finishes; cancelled waiters would let new edits exceed the cap.
       async.run(function()
+        if not current() then return end
+        local error_mark = display.repaint_download_error(state, state.ns, p)
         permits:with(function()
           if not current() then return end
           local path, reason
@@ -293,14 +327,26 @@ function M.update(state, content)
           elseif p.plantuml_source then
             path = async.await(2, image.render_plantuml_async, p.plantuml_source)
           elseif p.src_url then
-            path, reason = async.await(2, image.download_async, p.src_url)
+            local failures = state.failed_downloads
+            path, reason = async.await(function(done)
+              -- Fresh video downloads use Snacks' format checks and the larger video limit.
+              return image.download_preview_async(p.src_url, done, failures, p.video, {
+                backend = "snacks",
+                is_current = function()
+                  return not state.closed
+                    and owns_buffer(state)
+                    and (revision == state.revision or (p.video and display.requests_video(state, p.src_url)))
+                end,
+              })
+            end)
           end
           if not current() then return end
           if path then
+            if error_mark then display.clear_image_errors(state, error_mark) end
             p.path = path
             ready()
           else
-            require("md-render.display_utils").show_image_error(state.buf, state.ns, p, reason)
+            display.show_image_error(state.buf, state.ns, p, reason, state.error_marks)
           end
         end)
       end)
@@ -311,16 +357,33 @@ end
 
 function M.setup(win, content, ns, opts)
   assert(_G.Snacks and Snacks.image, "md-render: the snacks image backend requires Snacks.image")
+  -- Picker sources can own successive previews in the same window while detection is pending.
+  state_serial = state_serial + 1
   local state = {
     snacks = true,
+    error_marks = {},
+    failed_downloads = opts and opts.failed_downloads or {},
     win = win,
     buf = vim.api.nvim_win_get_buf(win),
     ns = ns or vim.api.nvim_create_namespace "md_render_snacks",
     opts = opts or {},
     revision = 0,
     objects = {},
-    group = vim.api.nvim_create_augroup("md_render_snacks_" .. win, { clear = true }),
+    group = vim.api.nvim_create_augroup("md_render_snacks_state_" .. state_serial, {}),
   }
+  if state.opts.is_current then
+    -- Pickers can keep the scratch loaded after retiring its preview.
+    local state_ref = setmetatable({ state }, { __mode = "v" })
+    vim.api.nvim_buf_attach(state.buf, false, {
+      on_lines = function()
+        local owner = state_ref[1]
+        if owner and owner.applying_content then return end
+        -- Retire before the next picker source can reuse the old placement's extmark IDs.
+        M.cleanup(owner)
+        return true
+      end,
+    })
+  end
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = state.group,
     buffer = state.buf,
@@ -340,7 +403,7 @@ function M.setup(win, content, ns, opts)
     buffer = state.buf,
     callback = function()
       vim.schedule(function()
-        if state.closed then return end
+        if state.closed or not owns_buffer(state) then return end
         for _, placement in pairs(state.objects) do
           placement:show()
           placement:update()
@@ -350,7 +413,7 @@ function M.setup(win, content, ns, opts)
   })
   state.content = content
   Snacks.image.terminal.detect(function()
-    if state.closed then return end
+    if state.closed or not owns_buffer(state) then return M.cleanup(state) end
     if not Snacks.image.terminal.env().placeholders then
       vim.notify("md-render: the Snacks backend requires Kitty Unicode placeholders", vim.log.levels.ERROR)
       return

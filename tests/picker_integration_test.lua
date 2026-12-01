@@ -72,6 +72,13 @@ end
 package.preload["telescope.previewers"] = function()
   return {
     new_buffer_previewer = function(spec)
+      function spec:preview(entry, status)
+        -- Telescope 0.1 passes the preview window directly and creates a buffer per entry.
+        local buf = vim.api.nvim_create_buf(false, true)
+        vim.api.nvim_win_set_buf(status.preview_win, buf)
+        self.state = { winid = status.preview_win, bufnr = buf }
+        self:define_preview(entry, status)
+      end
       return spec
     end,
   }
@@ -79,11 +86,8 @@ end
 local telescope = require("md-render.telescope").previewer()
 local win = vim.api.nvim_get_current_win()
 local function select_telescope(line)
-  -- new_buffer_previewer creates a scratch buffer per entry without get_buffer_by_name.
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_win_set_buf(win, buf)
-  telescope.define_preview({ state = { winid = win, bufnr = buf } }, { path = path, lnum = line })
-  return buf
+  telescope:preview({ path = path, lnum = line }, { preview_win = win })
+  return vim.api.nvim_win_get_buf(win)
 end
 for _, line in ipairs { 3, 7 } do
   local count = #rendered
@@ -141,6 +145,107 @@ if has_telescope then
     return #rendered == count + 1
   end)
   assert(vim.api.nvim_win_get_cursor(win)[1] == expected_row(rendered[#rendered].content, 7))
+
+  do
+    local remote = root .. "/telescope.md"
+    local url = "https://example.test/missing.png"
+    local entry = { path = remote, lnum = 1 }
+    local picker = require("md-render.telescope").previewer()
+    local pane = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false, { split = "right", win = win })
+    local layout = { preview = { winid = pane } }
+    local function failures_for(hit)
+      local before = #rendered
+      picker:preview(hit, { layout = layout, preview_win = pane }) -- the original pane can close on resize
+      wait_for(function()
+        return #rendered == before + 1
+      end)
+      return rendered[#rendered].opts.failed_downloads or {}
+    end
+    local function expect_retry(message)
+      local failures = failures_for(entry)
+      assert(failures[url] == nil, message)
+      failures[url] = "HTTP 404"
+    end
+    local function expect_empty(message)
+      local last_buf = vim.api.nvim_win_get_buf(win)
+      picker:preview(nil, status)
+      local empty = vim.api.nvim_win_get_buf(win)
+      assert(empty ~= last_buf and vim.deep_equal(vim.api.nvim_buf_get_lines(empty, 0, -1, false), { "" }), message)
+    end
+    vim.fn.writefile({ "![Missing](" .. url .. ")" }, remote)
+    local first = failures_for(entry)
+    first[url] = "HTTP 404"
+    local buf = picker.state.bufnr
+    assert(
+      failures_for(entry)[url] == "HTTP 404" and picker.state.bufnr ~= buf,
+      "Telescope reflow lost the download error"
+    )
+    vim.api.nvim_win_close(pane, true)
+    layout.preview.winid = win
+    picker.state.winid = win -- Telescope updates this before it previews in the replacement window.
+    assert(failures_for(entry)[url] == "HTTP 404", "restoring a hidden Telescope pane lost the download error")
+    assert(vim.api.nvim_win_get_buf(win) == picker.state.bufnr, "Telescope did not render in the replacement window")
+
+    vim.fn.writefile({ "![Missing](" .. url .. ")", "edited" }, remote)
+    local edited = failures_for(entry)
+    first[url] = "late error"
+    assert(edited[url] == nil, "edited Telescope source inherited a previous download error")
+    edited[url] = "HTTP 404"
+    local old_render = rendered[#rendered].opts
+    local second_hit = { path = remote, lnum = 2 }
+    assert(failures_for(second_hit) == edited, "another Telescope hit in the same file retried the download")
+    assert(not old_render.is_current(), "the previous Telescope result can still update the preview")
+    assert(vim.api.nvim_win_get_cursor(win)[1] == expected_row(rendered[#rendered].content, second_hit.lnum))
+    second_hit.col = 2
+    assert(failures_for(second_hit) == edited, "changing a match column discarded the file's failure")
+
+    local other_file = { path = path, lnum = 3 }
+    assert(failures_for(other_file)[url] == nil, "another Telescope file inherited the previous failure")
+    expect_retry "returning from another Telescope file retained a failure"
+    picker:preview(other_file, status)
+    expect_retry "visiting another Telescope file during debounce retained a failure"
+    expect_empty "an empty Telescope result set still displays the previous entry"
+    expect_retry "clearing Telescope results retained the download error"
+    picker:teardown()
+    expect_retry "reopening the Telescope previewer inherited a download error"
+    expect_empty "a reused Telescope previewer still displays the previous entry when its results empty"
+    picker:teardown()
+  end
+
+  do
+    local directory, deleted, racing = root .. "/directory.md", root .. "/deleted.md", root .. "/race.md"
+    vim.fn.mkdir(directory)
+    vim.fn.writefile({ "child" }, directory .. "/child.txt")
+    vim.fn.writefile({ "# Deleted" }, deleted)
+    vim.fn.writefile({ "# Raced" }, racing)
+    local conf, readfile = require("telescope.config").values, vim.fn.readfile
+    local native, delegated, reads = conf.buffer_previewer_maker, {}, {}
+    conf.buffer_previewer_maker = function(file, ...)
+      delegated[file] = true
+      return native(file, ...)
+    end
+    vim.fn.readfile = function(file, ...)
+      if file == racing then assert(vim.uv.fs_unlink(file)) end -- disappears after stat
+      reads[file] = true
+      return readfile(file, ...)
+    end
+    for _, file in ipairs { directory, deleted, racing } do
+      real:preview({ path = file }, status)
+      if file == deleted then assert(vim.uv.fs_unlink(file)) end -- disappears during debounce
+      wait_for(function()
+        return delegated[file]
+      end)
+      if file == directory then
+        wait_for(function()
+          return table.concat(vim.api.nvim_buf_get_lines(real.state.bufnr, 0, -1, false)):find("child.txt", 1, true)
+        end)
+      else
+        assert(vim.deep_equal(vim.api.nvim_buf_get_lines(real.state.bufnr, 0, -1, false), { "" }))
+      end
+    end
+    conf.buffer_previewer_maker, vim.fn.readfile = native, readfile
+    assert(not reads[directory] and not reads[deleted] and reads[racing], "unexpected Markdown file read")
+  end
 
   local long_path, lines = root .. "/long.md", {}
   for i = 1, 600 do
@@ -290,7 +395,7 @@ _G.Snacks = {
     },
   },
 }
-local preview = { win = { win = win, buf = vim.api.nvim_create_buf(false, true) } }
+local preview = { win = { win = win, buf = vim.api.nvim_create_buf(false, true) }, state = {} }
 vim.api.nvim_win_set_buf(win, preview.win.buf)
 function preview:reset()
   vim.bo[self.win.buf].modifiable = true
@@ -302,12 +407,15 @@ function preview:minimal() end
 local ctx = setmetatable({
   preview = preview,
   item = { cwd = root, file = "notes/readme.md", pos = { 3, 0 } },
-  picker = { opts = { previewers = { file = { max_size = 1024, max_line_length = 500 } } } },
+  picker = { preview = preview, opts = { previewers = { file = { max_size = 1024, max_line_length = 500 } } } },
 }, {
   __index = function(_, key)
     return key == "buf" and preview.win.buf or key == "win" and preview.win.win or nil
   end,
 })
+function ctx.picker:current()
+  return ctx.item
+end
 local snacks = require("md-render.snacks").preview()
 snacks(ctx)
 local content = rendered[#rendered].content
@@ -318,9 +426,12 @@ snacks(ctx)
 assert(#rendered == count, "unchanged rendered buffer should be reusable")
 assert(vim.api.nvim_win_get_cursor(win)[1] == expected_row(content, 7), "Snacks same-file grep did not move")
 
+local old_render = rendered[#rendered].opts
 preview:reset() -- Snacks Preview:refresh() clears the same scratch buffer on layout changes.
+assert(not old_render.is_current(), "a reset scratch still accepted media from the previous preview")
 snacks(ctx)
 assert(#rendered == count + 1 and vim.api.nvim_buf_line_count(ctx.buf) > 1, "layout reset left a blank cached preview")
+assert(not old_render.is_current(), "a new render made the previous media callbacks current again")
 preview.win.buf = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_win_set_buf(win, preview.win.buf)
 snacks(ctx)
@@ -349,11 +460,40 @@ for index, name in ipairs(binary_files) do
   assert(fallback == index + 1 and #rendered == count + 2, "binary Markdown entered the renderer")
 end
 
+-- Grep hits can come from a newer file at the same path while the scratch stays intact.
+do
+  local changed = root .. "/changed.md"
+  local function save(target, line, stamp)
+    vim.fn.writefile({ line, "", "![remote](https://example.invalid/changed.png)" }, target)
+    assert(vim.uv.fs_utime(target, stamp, stamp))
+  end
+  local function selected_line()
+    snacks(ctx)
+    return vim.trim(vim.api.nvim_buf_get_lines(ctx.buf, 0, 1, false)[1])
+  end
+  save(changed, "hit-one", 1700000000.125)
+  ctx.item = { cwd = root, file = "changed.md", pos = { 1, 0 } }
+  assert(selected_line() == "hit-one")
+  local before = #rendered
+  local failures = rendered[#rendered].opts.failed_downloads
+  assert(selected_line() == "hit-one" and #rendered == before, "unchanged grep hit rebuilt its preview")
+  save(changed, "hit-two", 1700000000.625)
+  assert(selected_line() == "hit-two", "same-size save in the same second reused stale Markdown")
+  assert(rendered[#rendered].opts.failed_downloads ~= failures, "source save retained old download failures")
+  save(changed .. ".new", "hit-new", 1700000000.625)
+  assert(vim.uv.fs_rename(changed .. ".new", changed))
+  assert(selected_line() == "hit-new", "renamed replacement reused stale Markdown")
+  assert(vim.uv.fs_unlink(changed))
+  assert(selected_line() == "native file preview", "a deleted Markdown file kept its old preview")
+end
+
 -- Narrow picker windows must budget their gutter and keep media headers on one row.
 do
   local narrow_path = root .. "/narrow.md"
   vim.fn.writefile({ "before", "", "---", "", "```lua", string.rep("x", 100), "```" }, narrow_path)
   local image_name = string.rep("long-name-", 12) .. ".png"
+  local video_name = "clip.mp4"
+  vim.fn.writefile({ "....ftypisom" }, root .. "/" .. video_name)
   assert(vim.uv.fs_copyfile("tests/fixtures/test_4x4.png", root .. "/" .. image_name))
   local narrow_buf = vim.api.nvim_create_buf(false, true)
   local narrow_win = vim.api.nvim_open_win(narrow_buf, true, {
@@ -366,24 +506,32 @@ do
   })
   vim.wo[narrow_win].wrap = true
   vim.wo[narrow_win].number, vim.wo[narrow_win].signcolumn, vim.wo[narrow_win].foldcolumn = true, "yes", "1"
-  local narrow_preview = { win = { win = narrow_win, buf = narrow_buf } }
+  local narrow_preview = { win = { win = narrow_win, buf = narrow_buf }, state = {} }
   narrow_preview.reset, narrow_preview.set_title, narrow_preview.minimal =
     preview.reset, preview.set_title, preview.minimal
-  local narrow_ctx = setmetatable({ preview = narrow_preview, picker = ctx.picker }, {
-    __index = function(_, key)
-      return key == "buf" and narrow_buf or key == "win" and narrow_win or nil
-    end,
-  })
-  local narrow_snacks = require("md-render.snacks").preview()
+  local narrow_ctx = setmetatable(
+    { preview = narrow_preview, picker = { preview = narrow_preview, opts = ctx.picker.opts } },
+    {
+      __index = function(_, key)
+        return key == "buf" and narrow_buf or key == "win" and narrow_win or nil
+      end,
+    }
+  )
+  function narrow_ctx.picker:current()
+    return narrow_ctx.item
+  end
+  ctx.item = { cwd = root, file = "notes/readme.md" }
+  snacks(ctx)
+  local other_picker = rendered[#rendered].opts
   for _, backend in ipairs { "telescope", "snacks" } do
-    for _, name in ipairs { "narrow.md", image_name } do
+    for _, name in ipairs { "narrow.md", image_name, video_name } do
       local before = #rendered
       vim.bo[narrow_buf].modifiable = true
       if backend == "telescope" then
         telescope.define_preview({ state = { winid = narrow_win, bufnr = narrow_buf } }, { path = root .. "/" .. name })
       else
         narrow_ctx.item = { cwd = root, file = name }
-        narrow_snacks(narrow_ctx)
+        snacks(narrow_ctx)
       end
       wait_for(function()
         return #rendered == before + 1
@@ -405,6 +553,11 @@ do
       else
         local placement = assert(output.image_placements[1])
         assert(placement.cols <= width - 2, backend .. " media must fit the same text area")
+        local owner = rendered[#rendered].opts
+        assert(owner and owner.buf == narrow_buf and owner.is_current(), backend .. " media lost its preview buffer")
+        vim.bo[narrow_buf].modifiable = true
+        vim.api.nvim_buf_set_lines(narrow_buf, 0, -1, false, { "another preview" })
+        assert(not owner.is_current(), backend .. " stale media still owns the replacement content")
       end
     end
   end
@@ -422,7 +575,7 @@ do
       })
     else
       narrow_ctx.item = { cwd = root, file = tab_image_name }
-      narrow_snacks(narrow_ctx)
+      snacks(narrow_ctx)
     end
     wait_for(function()
       return #rendered == before + 1
@@ -433,6 +586,7 @@ do
   telescope.teardown()
   vim.api.nvim_win_close(narrow_win, true)
   vim.api.nvim_buf_delete(narrow_buf, { force = true })
+  assert(other_picker.is_current(), "a second picker using the same previewer retired the first")
 end
 
 -- Optional real dependency contract: exercise Snacks' actual reset/refresh/file methods.
@@ -444,13 +598,17 @@ if snacks_path and snacks_path ~= "" then
   local window = Snacks.win { width = 60, height = 12, enter = false, show = true }
   preview = setmetatable({ win = window, state = {} }, { __index = require "snacks.picker.core.preview" })
   ctx.preview = preview
-  ctx.item = { cwd = root, file = "notes/readme.md", pos = { 3, 0 } }
+  ctx.picker.preview = preview
+  local remote_url = "https://example.invalid/layout.png"
+  vim.fn.writefile({ "# Preview", "", "![remote](" .. remote_url .. ")" }, root .. "/layout.md")
+  ctx.item = { cwd = root, file = "layout.md", pos = { 3, 0 } }
   preview.item = ctx.item
   ctx.prev = nil
   local native = require("md-render.snacks").preview()
   native(ctx)
   assert(vim.api.nvim_buf_line_count(ctx.buf) > 1, "real Snacks initial preview failed")
   count = #rendered
+  local old = rendered[count].opts
   preview:refresh {
     show_preview = function()
       native(ctx)
@@ -460,6 +618,10 @@ if snacks_path and snacks_path ~= "" then
     return #rendered == count + 1
   end)
   assert(vim.api.nvim_buf_line_count(ctx.buf) > 1, "real Snacks layout refresh blanked the preview")
+  assert(
+    old.failed_downloads == rendered[#rendered].opts.failed_downloads,
+    "real layout refresh lost its failure cache"
+  )
   ctx.item = { cwd = root, file = "large.md" }
   ctx.prev, preview.item = ctx.item, ctx.item
   native(ctx)
@@ -507,6 +669,80 @@ if snacks_path and snacks_path ~= "" then
     native(ctx)
   end)
   window:destroy()
+
+  -- Responsive presets can remove the preview window while the picker keeps the same result.
+  local reported, item = nil, { file = root .. "/layout.md", text = "layout.md" }
+  local other = { file = path, text = "readme.md" }
+  count = #rendered
+  local picker = Snacks.picker.pick {
+    items = { item, other },
+    enter = false,
+    layout = "default",
+    format = "text",
+    preview = native,
+    on_change = function(_, selected)
+      reported = selected
+    end,
+  }
+  wait_for(function()
+    return picker.preview.item == item and #rendered > count
+  end)
+  local on_change = picker.opts.on_change
+  local before_hide = rendered[#rendered].opts
+  before_hide.failed_downloads[remote_url] = "HTTP 404"
+  picker:set_layout "select"
+  assert(not picker.preview.win:valid() and picker:current() == item and not before_hide.is_current())
+  picker:set_layout "default"
+  wait_for(function()
+    return picker.preview.item == item and rendered[#rendered].opts ~= before_hide
+  end)
+  assert(rendered[#rendered].opts.failed_downloads[remote_url] == "HTTP 404", "restoring a hidden Snacks pane retried")
+  assert(picker.opts.on_change == on_change, "restoring the pane kept the temporary selection listener")
+  local function filter(pattern, expected)
+    picker.input:set(pattern)
+    picker:find { refresh = false }
+    wait_for(function()
+      return not picker:is_active() and picker:current() == expected and reported == expected
+    end)
+  end
+  local function leave_and_return(while_hidden)
+    picker:set_layout "select"
+    while_hidden()
+    assert(picker.opts.on_change == on_change, "leaving a hidden result kept the temporary selection listener")
+    local old_opts = rendered[#rendered].opts
+    picker:set_layout "default"
+    wait_for(function()
+      return picker.preview.item == item and rendered[#rendered].opts ~= old_opts
+    end)
+    local failures = rendered[#rendered].opts.failed_downloads
+    assert(not failures[remote_url], "returning to a hidden Snacks result kept its previous failure")
+    failures[remote_url] = "HTTP 404"
+  end
+  leave_and_return(function()
+    picker.list:move(2, true)
+    wait_for(function()
+      return reported == other
+    end)
+    picker.list:move(1, true)
+    wait_for(function()
+      return reported == item
+    end)
+  end)
+  leave_and_return(function()
+    filter("no-matches", nil)
+    filter("layout", item)
+  end)
+  local previous = rendered[#rendered].opts
+  picker:toggle("preview", { enable = false })
+  picker:toggle("preview", { enable = true })
+  wait_for(function()
+    return picker.preview.item == item and rendered[#rendered].opts ~= previous
+  end)
+  assert(
+    not rendered[#rendered].opts.failed_downloads[remote_url],
+    "manually reopening the Snacks preview kept a failure"
+  )
+  picker:close()
   print "Real Snacks dependency: layout refresh, native filesize warning and binary preview OK"
 else
   print "SKIP real Snacks picker contract: set MD_RENDER_SNACKS_PATH to an installed checkout"

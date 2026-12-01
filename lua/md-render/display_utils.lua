@@ -49,7 +49,13 @@ function M.scroll_to_picker_line(win, line, content)
   vim.api.nvim_win_set_cursor(win, { target, col or 0 })
 end
 
-local function show_image_error(buf, ns, placement, reason)
+-- Clearing the caller's namespace can recycle an ID for another preview or a caller-owned mark.
+local error_owners = setmetatable({}, { __mode = "v" })
+local function error_key(buf, ns, id)
+  return buf .. ":" .. ns .. ":" .. id
+end
+
+local function show_image_error(buf, ns, placement, reason, marks)
   local count = vim.api.nvim_buf_line_count(buf)
   if placement.line >= count then return end
   local row = math.min(placement.line + math.floor((placement.rows or 1) / 2), count - 1)
@@ -89,20 +95,80 @@ local function show_image_error(buf, ns, placement, reason)
   if #status > columns then status = failed end
   if #status > columns then status = "Failed" end
   if #status > columns then status = "!" end
-  vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
+  -- An early repaint and the completed job can report the same placement.
+  local existing
+  for _, mark in
+    ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, { row, col }, { row, col }, { details = true, type = "virt_text" }))
+  do
+    if mark[4].hl_group == "MdRenderImageError" and error_owners[error_key(buf, ns, mark[1])] == marks then
+      existing = mark[1]
+      break
+    end
+  end
+  local id = vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
+    id = existing,
+    hl_group = "MdRenderImageError", -- tag the zero-width anchor in the caller's namespace
     virt_text = { { prefix .. status .. string.rep(" ", width - #status), "ErrorMsg" } },
     virt_text_pos = "overlay",
     virt_text_repeat_linebreak = pending ~= nil and not placement.cell_cols or false,
     priority = vim.hl.priorities.user,
   })
+  local key = error_key(buf, ns, id)
+  error_owners[key] = marks
+  if marks then marks[id] = key end
+  return id
+end
+
+--- Retire one recovered error, or all errors owned by a previous layout.
+function M.clear_image_errors(state, mark)
+  local marks = state.error_marks
+  local retiring = mark and { [mark] = marks[mark] } or marks
+  for id, key in pairs(retiring) do
+    if error_owners[key] == marks then
+      error_owners[key] = nil
+      if vim.api.nvim_buf_is_loaded(state.buf) then
+        local details = vim.api.nvim_buf_get_extmark_by_id(state.buf, state.ns, id, { details = true })[3]
+        if details and details.hl_group == "MdRenderImageError" then
+          vim.api.nvim_buf_del_extmark(state.buf, state.ns, id)
+        end
+      end
+    end
+    marks[id] = nil
+  end
 end
 
 --- Overlay a failure using the target buffer's display options, even after an async callback.
 ---@param reason? string short download diagnostic
-function M.show_image_error(buf, ns, placement, reason)
-  vim.api.nvim_buf_call(buf, function()
-    show_image_error(buf, ns, placement, reason)
+---@param marks? table<integer, string> errors owned by this renderer
+---@return integer? extmark
+function M.show_image_error(buf, ns, placement, reason, marks)
+  return vim.api.nvim_buf_call(buf, function()
+    return show_image_error(vim.api.nvim_get_current_buf(), ns, placement, reason, marks)
   end)
+end
+
+--- Rebuilding clears the error overlay even if other placements still hold every producer slot.
+function M.repaint_download_error(state, ns, placement)
+  if not ns or placement.path or not placement.src_url then return end
+  local image = require "md-render.image"
+  local get_cached = placement.video and not state.snacks and image.get_video_cached or image.get_cached
+  local reason = image.preview_download_error(placement.src_url, state.failed_downloads, placement.video, get_cached)
+  if reason ~= nil then return M.show_image_error(state.buf, ns, placement, reason or nil, state.error_marks) end
+end
+
+--- A layout rebuild may still need the same video while its new placement waits for a download slot.
+function M.requests_video(state, url)
+  for _, placement in ipairs(state.placements) do
+    if
+      placement.video
+      and placement.src_url == url
+      and not placement.path
+      and (state.snacks or state.placement_near_viewport(placement))
+    then
+      return true
+    end
+  end
+  return false
 end
 
 --- Mouse coordinates shared by preview clicks and URL hover.
@@ -1000,9 +1066,13 @@ end
 ---@field image_ids table<string, integer>  path -> Kitty image ID (transmitted)
 ---@field anims table<string, MdRender.AnimState>  path -> animation state
 ---@field tasks table<MdRender.ImagePlacement, vim.async.Task>  work started per placement
+---@field failed_downloads table<string, string|false>  download errors for the current preview source
 ---@field win integer
 ---@field closed boolean
+---@field ns? integer
+---@field error_marks table<integer, string>
 ---@field redraw_timer any?
+---@field _rebuild_timer? uv.uv_timer_t   -- media completion is waiting for layout
 ---@field autocmd_ids integer[]
 
 --- Transmit all images and display them. Returns state for re-display and cleanup.
@@ -1046,10 +1116,19 @@ local function stop_timer(state, key)
   end
 end
 
+---@class MdRender.ImageOptions
+---@field buf? integer
+---@field failed_downloads? table<string, string|false>
+---@field is_current? fun(): boolean
+---@field on_ready? fun()
+---@field build_content? fun(): MdRender.Content
+---@field on_content_applied? fun(content: MdRender.Content)
+---@field on_placeholder_cleared? fun()
+
 ---@param win integer
 ---@param content MdRender.Content
 ---@param ns integer?
----@param opts? { buf?: integer, on_ready?: fun(), build_content?: fun(): MdRender.Content, on_content_applied?: fun(content: MdRender.Content) }
+---@param opts? MdRender.ImageOptions
 ---@return MdRender.ImageState?
 function M.setup_images(win, content, ns, opts)
   if not content.image_placements or #content.image_placements == 0 then return nil end
@@ -1066,7 +1145,10 @@ function M.setup_images(win, content, ns, opts)
   ---@type MdRender.ImageState
   local state = {
     placements = content.image_placements,
+    failed_downloads = opts and opts.failed_downloads or {},
     image_ids = {},
+    error_marks = {},
+    ns = ns,
     anims = {},
     tx_dims = {}, -- path → {w, h}: actual transmitted image dimensions
     win = win,
@@ -1083,6 +1165,7 @@ function M.setup_images(win, content, ns, opts)
       and vim.api.nvim_win_is_valid(state.win)
       and vim.api.nvim_buf_is_valid(state.buf)
       and vim.api.nvim_win_get_buf(state.win) == state.buf
+      and (not opts or not opts.is_current or opts.is_current())
   end
   local function visible()
     return current() and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
@@ -1110,11 +1193,11 @@ function M.setup_images(win, content, ns, opts)
         vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
         M.apply_content_to_buffer(buf, ns, new_content)
         vim.bo[buf].modifiable = was_modifiable
-        M.update_images(state, win, new_content, ns, opts)
         -- A download changes how many rows an image occupies, so every line
         -- below it moves. Anything else anchored to rendered line numbers has
         -- to be told, or it keeps pointing at the pre-rebuild layout.
         if opts.on_content_applied then opts.on_content_applied(new_content) end
+        M.update_images(state, win, new_content, ns, opts)
       end, 150)
     end
   end
@@ -1412,6 +1495,7 @@ function M.setup_images(win, content, ns, opts)
       vim.bo[buf].modifiable = was_modifiable
       -- An asynchronous image redraw must retain the source's unsaved state.
       vim.bo[buf].modified = was_modified
+      if opts and opts.on_placeholder_cleared then opts.on_placeholder_cleared() end
     end
   end
 
@@ -1565,9 +1649,10 @@ function M.setup_images(win, content, ns, opts)
   --- Produce the placement's file, if it does not have one yet.
   ---@async
   ---@param placement MdRender.ImagePlacement
+  ---@param revision integer
   ---@return string? path
   ---@return string? download_reason
-  local function produce(placement)
+  local function produce(placement, revision)
     if placement.mermaid_source then
       local path = async.await(2, image.render_mermaid_async, placement.mermaid_source)
       if path then placement.mermaid_source = nil end
@@ -1577,8 +1662,16 @@ function M.setup_images(win, content, ns, opts)
       if path then placement.plantuml_source = nil end
       return path
     elseif placement.src_url then
-      local download = placement.video and image.download_video_async or image.download_async
-      return async.await(2, download, placement.src_url)
+      local failures = state.failed_downloads
+      return async.await(function(done)
+        return image.download_preview_async(placement.src_url, done, failures, placement.video, {
+          backend = "kitty",
+          is_current = function()
+            return current()
+              and (revision == state.revision or (placement.video and M.requests_video(state, placement.src_url)))
+          end,
+        })
+      end)
     end
     return nil
   end
@@ -1589,7 +1682,7 @@ function M.setup_images(win, content, ns, opts)
   local function process_placement_async(placement, revision, owner)
     if placement.path then return show(placement, placement.path, revision, owner) end
 
-    local path, reason = produce(placement)
+    local path, reason = produce(placement, revision)
     if not path then return false, reason end
     if not current(revision) then return end
     -- A file that did not exist when the content was built changes how many
@@ -1626,6 +1719,7 @@ function M.setup_images(win, content, ns, opts)
   ---@param placement MdRender.ImagePlacement
   process_placement = function(placement)
     if not current() or in_flight(placement) then return end
+    local error_mark = M.repaint_download_error(state, ns, placement)
     local revision, owner = state.revision, state.owner
     -- show() can resize the terminal placement; the buffer still owns the original rectangle.
     local reserved = vim.tbl_extend("force", {}, placement)
@@ -1635,11 +1729,14 @@ function M.setup_images(win, content, ns, opts)
         -- queued behind a permit.
         if not current(revision) then return end
         local ok, shown, reason = pcall(process_placement_async, placement, revision, owner)
-        if current(revision) and (not ok or shown == false) then
+        if not current(revision) then return end
+        if not ok or shown == false then
           placement._retries = MAX_RETRIES
           if ns and placement.line < vim.api.nvim_buf_line_count(state.buf) then
-            M.show_image_error(state.buf, ns, reserved, reason)
+            M.show_image_error(state.buf, ns, reserved, reason, state.error_marks)
           end
+        elseif shown and error_mark then
+          M.clear_image_errors(state, error_mark)
         end
       end)
     end)
@@ -1745,6 +1842,7 @@ function M.update_images(state, win, content, ns, opts)
     state = nil
   end
   if not vim.api.nvim_win_is_valid(win) then return nil end
+  if state and opts and opts.failed_downloads then state.failed_downloads = opts.failed_downloads end
   if state and state.snacks then return require("md-render.snacks_image").update(state, content) end
   -- No previous state: full setup from scratch
   if not state then return M.setup_images(win, content, ns, opts) end
@@ -1759,6 +1857,7 @@ function M.update_images(state, win, content, ns, opts)
   -- Keep shared producers running under their permits, but retire their targets.
   state.revision = state.revision + 1
   state.owner = {}
+  M.clear_image_errors(state)
   stop_timer(state, "_rebuild_timer")
 
   -- Build set of paths present in new placements
@@ -1835,6 +1934,7 @@ function M.cleanup_images(state)
   if state and state.snacks then return require("md-render.snacks_image").cleanup(state) end
   if not state or state.closed then return end
   state.closed = true
+  M.clear_image_errors(state)
   local image = require "md-render.image"
 
   -- Stop placement tasks. Shared producers may still finish; their completion

@@ -792,23 +792,57 @@ end)
 vim.fn.jobstop(child)
 assert(ok, err)
 
--- Same-file grep navigation must reuse failed content; external resets still invalidate it.
+-- Grep navigation and layout refreshes keep failures until the preview is left or repurposed.
 local root = vim.fn.tempname()
 vim.fn.mkdir(root, "p")
-vim.fn.writefile(
-  { "# Title", "", "![remote](https://example.invalid/picker-failure.png)", "", "first", "", "last" },
-  root .. "/readme.md"
-)
+local good_url = ("https://example.invalid/picker-ready-%s.png"):format(vim.uv.hrtime())
+vim.fn.writefile({
+  "![remote](https://example.invalid/picker-failure.png)",
+  "",
+  "![ready](" .. good_url .. ")",
+  "",
+  "first",
+  "",
+  "last",
+  "",
+  "---",
+  "",
+  "> - Station | Report",
+  ">   --- | ---",
+  ">   Harbor | Blue",
+}, root .. "/readme.md")
 local pending, resets = {}, 0
-image.download_preview_async = function(_, callback)
-  pending[#pending + 1] = callback
+local finish_download, finish_transmission
+image.download_preview_async = download_preview_async
+image.set_download_fn(function(url, output, done)
+  if url ~= good_url then return false end
+  finish_download = function()
+    assert(vim.uv.fs_copyfile(png, output))
+    done(true)
+  end
+  return true
+end)
+vim.system = function(cmd, _, callback)
+  assert(cmd[1] == "curl")
+  pending[#pending + 1] = function(status)
+    callback { code = 22, stdout = status, stderr = "" }
+  end
+  return { pid = 0 }
+end
+image.transmit_image_async = function(_, callback)
+  finish_transmission = callback
 end
 _G.Snacks = { picker = { util = {
   path = function(item)
     return item.cwd .. "/" .. item.file
   end,
 } } }
-local preview = { win = { win = win, buf = buf } }
+win = vim.api.nvim_open_win(
+  buf,
+  true,
+  { relative = "editor", row = 0, col = 0, width = 72, height = 20, style = "minimal" }
+)
+local preview = { win = { win = win, buf = buf }, state = {} }
 function preview:reset()
   resets = resets + 1
   vim.bo[buf].modifiable = true
@@ -822,48 +856,142 @@ local ctx = {
   win = win,
   buf = buf,
   item = { cwd = root, file = "readme.md", pos = { 5, 0 } },
-  picker = { opts = { previewers = { file = { max_size = 1024 } } } },
+  picker = { preview = preview, opts = { previewers = { file = { max_size = 1024 } } } },
 }
+function ctx.picker:current()
+  return ctx.item
+end
 local render = require("md-render.snacks").preview()
+local function show()
+  ctx.prev, preview.item = preview.item, ctx.item
+  if ctx.item then return render(ctx) end
+  preview:reset()
+end
+local function finish_old_request(index, status)
+  local done = false
+  image.download_async("https://example.invalid/picker-failure.png", function()
+    done = true
+  end)
+  pending[index](status)
+  wait_for(function()
+    return done
+  end, "old picker request did not finish")
+end
 local function picker_has_error(reason)
   for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
     local text = m[4].virt_text
     if text and text[1][2] == "ErrorMsg" and vim.trim(text[1][1]) == "Image failed: " .. reason then return true end
   end
 end
-render(ctx)
+show()
 wait_for(function()
-  return #pending == 1
+  return #pending == 1 and finish_download
 end, "picker download did not start")
 tick = vim.api.nvim_buf_get_changedtick(buf)
-pending[1](nil, "HTTP 404")
+pending[1] "404"
 wait_for(function()
   return picker_has_error "HTTP 404"
 end, "picker failure had no feedback")
 assert(vim.api.nvim_buf_get_changedtick(buf) == tick)
-local first_hit = vim.api.nvim_win_get_cursor(win)[1]
-ctx.item.pos = { 7, 0 }
-render(ctx)
-assert(resets == 1 and #pending == 1, "same-file selection retried failed media")
-assert(vim.api.nvim_win_get_cursor(win)[1] > first_hit, "same-file grep navigation stopped working")
-preview:reset()
-render(ctx)
+finish_download()
 wait_for(function()
-  return #pending == 2
+  return finish_transmission
+end, "the picker did not reflow after the other image arrived")
+tick = vim.api.nvim_buf_get_changedtick(buf)
+finish_transmission(42, 4, 4)
+wait_for(function()
+  return vim.api.nvim_buf_get_changedtick(buf) > tick
+end, "Kitty did not clear the placeholder after the rebuild")
+ctx.item = { cwd = root, file = "readme.md", pos = { 7, 0 } }
+show()
+assert(resets == 1 and #pending == 1, "a different grep hit in the same file retried failed media")
+assert(vim.trim(vim.api.nvim_get_current_line()) == "last", "same-file grep used the old layout")
+ctx.item.pos = { 11, 0 }
+show()
+assert(vim.api.nvim_get_current_line():find("Report", 1, true), "same-file grep missed the table header after reflow")
+assert(picker_has_error "HTTP 404", "the picker lost the failure after reflow")
+for _, width in ipairs { 52, 52, 72 } do
+  vim.api.nvim_win_set_width(win, width)
+  -- Snacks Preview:refresh also resets at unchanged dimensions.
+  preview.item = nil
+  preview:reset()
+  show()
+  wait_for(function()
+    return #pending > 1 or picker_has_error "HTTP 404"
+  end, "layout refresh lost the failure")
+  assert(#pending == 1, "Snacks layout refresh retried the failed download")
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local rule = assert(vim.tbl_filter(function(text)
+    return text:find("─", 1, true)
+  end, lines)[1])
+  assert(vim.fn.strdisplaywidth(rule) == width - 4, "layout refresh reused an old rule width")
+end
+local layout_resets = resets
+finish_transmission = nil
+preview:reset()
+show()
+wait_for(function()
+  return #pending == 2 and finish_transmission
 end, "external reset did not rebuild media content")
-assert(resets == 3 and vim.api.nvim_buf_line_count(buf) > 1)
-vim.fn.writefile({ "![next](https://example.invalid/picker-next.png)" }, root .. "/next.md")
-ctx.item = { cwd = root, file = "next.md", pos = { 1, 0 } }
-render(ctx)
+assert(resets == layout_resets + 2 and vim.api.nvim_buf_line_count(buf) > 1)
+-- Discard a transmission that finished after the picker scratch was repurposed.
+vim.bo[buf].modifiable = true
+vim.api.nvim_buf_set_lines(buf, -2, -1, false, { "external edit" })
+vim.bo[buf].modifiable = false
+tick = vim.api.nvim_buf_get_changedtick(buf)
+local discarded_id, delete_image = nil, image.delete_image
+image.delete_image = function(id)
+  discarded_id = id
+end
+finish_transmission(43, 4, 4)
+image.delete_image = delete_image
+assert(discarded_id == 43 and vim.api.nvim_buf_get_changedtick(buf) == tick, "late transmission changed the scratch")
+finish_old_request(2, "502")
+assert(not picker_has_error "HTTP 502", "late failure painted over the repurposed scratch")
+show()
+assert(resets == layout_resets + 3, "a delayed transmission hid an external scratch edit")
 wait_for(function()
   return #pending == 3
+end, "new render of the edited scratch did not retry the request")
+vim.fn.writefile({ "![next](https://example.invalid/picker-next.png)" }, root .. "/next.md")
+ctx.item = { cwd = root, file = "next.md", pos = { 1, 0 } }
+show()
+wait_for(function()
+  return #pending == 4
 end, "next picker item did not start its download")
-pending[2](nil, "HTTP 403")
-pending[3](nil, "HTTP 410")
+pending[4] "410"
 wait_for(function()
   return picker_has_error "HTTP 410"
 end, "next item lost its own error")
-assert(not picker_has_error "HTTP 403", "a late failure appeared on the next picker item")
-vim.api.nvim_exec_autocmds("WinClosed", { pattern = tostring(win), modeline = false })
+finish_old_request(3, "403")
+assert(picker_has_error "HTTP 410" and not picker_has_error "HTTP 403", "a late failure changed the next picker item")
+local selected = ctx.item
+ctx.item = nil
+show()
+ctx.item = selected
+show()
+wait_for(function()
+  return #pending == 5
+end, "returning from an empty result kept the previous failure")
+pending[5] "503"
+wait_for(function()
+  return picker_has_error "HTTP 503"
+end, "the new preview lost its own failure")
+-- Another writer can take the scratch between a layout reset and the next preview callback.
+preview.item = nil
+preview:reset()
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "another preview" })
+preview:reset()
+show()
+wait_for(function()
+  return #pending == 6 or picker_has_error "HTTP 503"
+end, "the next preview did not render")
+assert(#pending == 6, "a layout reset concealed an external scratch write")
+pending[6] "504"
+wait_for(function()
+  return picker_has_error "HTTP 504"
+end, "the replacement preview lost its own failure")
+vim.api.nvim_win_close(win, true)
+vim.fn.delete(assert(image.get_cached(good_url)))
 vim.fn.delete(root, "rf")
 print "Image failure: reserved rows, narrow diagrams, UTF-8 table cells, unchanged ticks and picker reset/navigation OK"

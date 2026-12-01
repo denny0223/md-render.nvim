@@ -1422,6 +1422,10 @@ once with the video limit.
 If the shared transfer recognizes a classic QuickTime movie, a native Kitty
 video preview can retry it as video.
 
+Telescope and Snacks keep the error when you resize the preview or select
+another match in the same unchanged file. To retry, preview another file and
+return. Selecting a match after saving changes to its file reloads it.
+
 With Snacks, automatic layout uses the available window width, capped by
 |g:md_render_max_width| when set; an explicit max_width takes precedence.
 Images fit within the window height minus six rows, keep their aspect ratio,

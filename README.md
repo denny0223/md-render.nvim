@@ -183,6 +183,8 @@ Remote images and videos load automatically in document previews and configured 
 
 A failed download keeps its error in place as other media finish loading. To retry, edit the Markdown source of a live preview or close its last view and reopen it. If a `<video>` joins an image download that exceeds the image size limit, the preview retries once with the video limit.
 
+Telescope and Snacks keep the error when you resize the preview or select another match in the same unchanged file. To retry, preview another file and return.
+
 ### Optional Snacks image backend
 
 This setup enables static images, diagrams, viewport fitting, and focused image tabs. It requires:

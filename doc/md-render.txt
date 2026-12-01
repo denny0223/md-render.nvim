@@ -1414,6 +1414,14 @@ HTTP(S) URLs and redirects, treats URLs literally, and ignores .curlrc.
 Proxy and CA environment settings still apply. Use |image.set_download_fn()|
 for custom authentication.
 
+A download error stays in place when other media finish loading. Edit the
+Markdown source of a live preview or close its last view and reopen it to
+retry. Previews can share an ongoing download for the same URL. If a <video>
+joins an image download that exceeds the image size limit, the preview retries
+once with the video limit.
+If the shared transfer recognizes a classic QuickTime movie, a native Kitty
+video preview can retry it as video.
+
 With Snacks, automatic layout uses the available window width, capped by
 |g:md_render_max_width| when set; an explicit max_width takes precedence.
 Images fit within the window height minus six rows, keep their aspect ratio,

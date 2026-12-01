@@ -79,6 +79,115 @@ assert(state.closed and placement.closed, "cleanup must retire the placement")
 assert(#drawn_rows() == 0, "cleanup must remove image extmarks")
 vim.api.nvim_win_close(other_win, true)
 
+-- A different picker source can reuse the scratch before Snacks paints a ready image.
+do
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local owned = backend.setup(win, content, nil, {
+    is_current = function()
+      return vim.api.nvim_buf_get_changedtick(buf) == tick
+    end,
+  })
+  local queued = assert(owned.objects[1])
+  wait_for(function()
+    return #drawn_rows() > 0
+  end, "first picker image did not paint")
+  local mark = assert(queued.eids[1])
+  queued:update()
+  vim.api.nvim_buf_clear_namespace(buf, Snacks.image.placement.ns, 0, -1)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "First result", "Second result", "Third result" })
+  local ns = Snacks.image.placement.ns
+  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { id = mark, virt_text = { { "New image" } } })
+  wait_for(function()
+    return queued.closed
+  end, "queued placement update did not finish")
+  local replacement = vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark, { details = true })
+  assert(replacement[3] and replacement[3].virt_text[1][1] == "New image", "stale placement removed the next image")
+  assert(#drawn_rows() == 1, "stale placement painted over the next picker's text")
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  backend.cleanup(owned)
+end
+
+-- Telescope keeps retired preview buffers loaded while the picker is open.
+do
+  local scratch = vim.api.nvim_create_buf(false, true)
+  local ns = vim.api.nvim_create_namespace "snacks_retired_picker"
+  local url = "https://example.invalid/picker-thumbnail.png"
+  local function open(target)
+    vim.api.nvim_win_set_buf(win, target)
+    local media = { image_placements = { { src_url = url, line = 0, col = 0, rows = 1, cols = 24 } } }
+    local owned = backend.setup(win, media, ns, {
+      failed_downloads = { [url] = "HTTP 404" },
+      is_current = function()
+        return vim.api.nvim_win_get_buf(win) == target
+      end,
+    })
+    wait_for(function()
+      return #vim.api.nvim_buf_get_extmarks(target, ns, 0, -1, {}) > 0
+    end, "failed picker thumbnail did not render")
+    return owned
+  end
+  local owned = open(scratch)
+  local retired = setmetatable({ owned, owned.content }, { __mode = "v" })
+  backend.cleanup(owned)
+  owned = open(buf)
+  assert(vim.api.nvim_buf_is_loaded(scratch), "picker discarded its old scratch")
+  -- Exclude LuaJIT trace references when checking what the loaded scratch buffer retains.
+  if jit then jit.flush() end
+  collectgarbage "collect"
+  assert(not retired[1] and not retired[2], "loaded scratch retained the retired preview or its content")
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "Late edit" })
+  assert(not owned.closed, "editing the old scratch retired the current preview")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  assert(owned.closed, "overwriting the current scratch left its preview active")
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_delete(scratch, { force = true })
+end
+
+-- An explicit video gets its own transfer after an image at the same URL fails.
+do
+  local display = require "md-render.display_utils"
+  local ns = vim.api.nvim_create_namespace "snacks_remote_video_test"
+  local url = "https://example.invalid/remote-video-" .. vim.uv.hrtime()
+  local transfers, system = {}, vim.system
+  vim.system = function(cmd, opts, callback)
+    if cmd[1] ~= "curl" then return system(cmd, opts, callback) end
+    local limits = {}
+    for i, arg in ipairs(cmd) do
+      if arg == "--max-time" or arg == "--max-filesize" then limits[arg] = tonumber(cmd[i + 1]) end
+    end
+    transfers[#transfers + 1] = limits
+    callback { code = 22, stdout = #transfers == 1 and "503" or "410" }
+    return { pid = 0 }
+  end
+  local function render(line)
+    local media = require("md-render.preview").build_content({ line }, { max_width = 72, text_scale = false })
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    display.apply_content_to_buffer(buf, ns, media)
+    return media
+  end
+  local function error_shown(status)
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+      local text = mark[4].virt_text
+      if text and text[1][2] == "ErrorMsg" and text[1][1]:find(status, 1, true) then return true end
+    end
+  end
+  local owned = backend.setup(win, render("![poster](" .. url .. ")"), ns)
+  wait_for(function()
+    return error_shown "HTTP 503"
+  end, "image did not report its own HTTP failure")
+  backend.update(owned, render('<video src="' .. url .. '"></video>'))
+  wait_for(function()
+    return error_shown "HTTP 410"
+  end, "the video inherited the image's HTTP failure")
+  assert(#transfers == 2)
+  assert(transfers[1]["--max-time"] == 10 and transfers[1]["--max-filesize"] == 20000000)
+  assert(transfers[2]["--max-time"] == 30 and transfers[2]["--max-filesize"] == 104857600)
+  backend.cleanup(owned)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.system = system
+end
+
 -- Animated sources must bypass Snacks' first-page conversion. Exercise the
 -- real decoder and placements, recording only the requests sent to Kitty.
 if vim.fn.executable "ffmpeg" == 1 then
@@ -93,7 +202,7 @@ if vim.fn.executable "ffmpeg" == 1 then
   end
   local animated = backend.setup(win, media)
   local function loaded()
-    if animated.timer then return false end -- Dimension discovery can still replace placements.
+    if animated._rebuild_timer then return false end -- Dimension discovery can still replace placements.
     for idx = 1, 3 do
       local object = animated.objects[idx]
       local task = object and object.img._md_render_upload
@@ -418,17 +527,35 @@ do
     local row = p.line + math.floor(p.rows / 2)
     local first, last = media.lines[row + 1]:find("Loading image...", 1, true)
     assert(first, "fixture did not contain a progress message")
-    local failures = 0
+    local failures = {}
     for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
       local text = mark[4].virt_text and mark[4].virt_text[1][1]
       if text and text:find("Image failed", 1, true) then
-        failures = failures + 1
+        failures[#failures + 1] = mark[1]
         assert(mark[2] == row and mark[3] <= first - 1 and mark[3] + #text >= last, "failure left progress visible")
       end
     end
-    assert(failures == 1, "failure must have one overlay per placement")
+    assert(#failures == 1, "failure must have one overlay per placement")
+    return failures[1]
   end
   local ok, err = pcall(function()
+    local conversions = 0
+    local hold_src, finish
+    spawn.new = function(opts)
+      if vim.list_contains(opts.args, "-write") then
+        conversions = conversions + 1
+        if hold_src and opts.args[1] == hold_src .. "[0]" then
+          local on_exit = opts.on_exit
+          opts.on_exit = function(proc, failed)
+            assert(failed, "the external converter should have read the broken JPEG")
+            finish = function()
+              on_exit(proc, failed)
+            end
+          end
+        end
+      end
+      return spawn_new(opts)
+    end
     -- Clear Snacks' executable cache with its real module, then make no
     -- ImageMagick commands discoverable without touching the host installation.
     Snacks.image.convert = dofile(snacks_path .. "/lua/snacks/image/convert.lua")
@@ -443,13 +570,14 @@ do
       return missing.objects[1] and missing.objects[1].img:failed()
     end, "missing ImageMagick did not fail")
     vim.wait(30) -- Drain the converter's scheduled placement error callback.
-    failure_overlay(media, tick, modified)
+    local failed_mark = failure_overlay(media, tick, modified)
     assert(#messages == 1 and messages[1].level == vim.log.levels.WARN, "one useful warning must be delivered")
     for _, hint in ipairs { "ImageMagick 7", "Neovim's PATH", ":checkhealth md-render", ":checkhealth snacks" } do
       assert(messages[1].message:find(hint, 1, true), "missing-tool warning lacks " .. hint)
     end
     local failed_image = missing.objects[1].img
     backend.cleanup(missing)
+    assert(#vim.api.nvim_buf_get_extmark_by_id(buf, ns, failed_mark, {}) == 0, "cleanup left the conversion error")
     vim.bo[buf].modified = false
     tick, modified = apply(media)
     local cached = backend.setup(win, media, ns)
@@ -458,14 +586,130 @@ do
       return cached.objects[1] ~= nil
     end, "cached failure did not create a placement")
     assert(cached.objects[1].img == failed_image and failed_image:failed(), "fixture did not reuse the failed image")
-    failure_overlay(media, tick, modified) -- No later converter callback repairs a cached constructor failure.
+    local cached_mark = failure_overlay(media, tick, modified) -- The constructor can return an already failed image.
     cached.objects[1]:error()
     failure_overlay(media, tick, modified)
-    assert(#messages == 1, "reopening or repeated errors duplicated the same warning")
+    assert(
+      #messages == 1 and conversions == 0,
+      "reopening a missing-tool failure spawned work or duplicated its warning"
+    )
     backend.cleanup(cached)
+    assert(#vim.api.nvim_buf_get_extmark_by_id(buf, ns, cached_mark, {}) == 0, "cleanup left the cached failure")
 
     vim.env.PATH = saved_path
     Snacks.image.convert = dofile(snacks_path .. "/lua/snacks/image/convert.lua")
+    -- Snacks caches failed conversions by filename. A repaired ordinary file needs a fresh image
+    -- while an independent placement can still own the old one.
+    local poster = make_content "poster"
+    local path = poster.image_placements[1].path
+    local previous_warnings = #messages
+    assert(vim.fn.writefile({ "broken JPEG" }, path) == 0)
+    apply(poster)
+    local broken = backend.setup(win, poster, ns)
+    owners[#owners + 1] = broken
+    wait_for(function()
+      return broken.objects[1] and broken.objects[1].img:failed() and #messages > previous_warnings
+    end, "ordinary JPEG did not fail")
+    local original_image = broken.objects[1].img
+    local peer = Snacks.image.placement.new(buf, path, { inline = true, pos = { 1, 0 } })
+    assert(peer.img == original_image, "the independent placement should share the original failed image")
+    backend.cleanup(broken)
+    local unchanged = backend.setup(win, poster, ns)
+    owners[#owners + 1] = unchanged
+    wait_for(function()
+      return unchanged.objects[1] and unchanged.objects[1].img:failed()
+    end, "unchanged JPEG did not reopen")
+    local checked_broken, attempts = unchanged.objects[1].img, conversions
+    unchanged.objects[1]:error()
+    assert(#messages == previous_warnings + 1, "checking the same broken file duplicated its warning")
+    backend.update(unchanged, poster)
+    assert(
+      unchanged.objects[1].img == checked_broken and conversions == attempts and attempts <= 2,
+      "unchanged broken bytes must settle after at most one version check"
+    )
+    backend.cleanup(unchanged)
+    assert(vim.uv.fs_copyfile(root .. "/assets/demo/test.jpg", path))
+    local repaired = backend.setup(win, poster, ns)
+    owners[#owners + 1] = repaired
+    wait_for(function()
+      return repaired.objects[1] and repaired.objects[1]:ready()
+    end, "reopening a repaired ordinary JPEG reused its cached conversion failure")
+    assert(
+      not peer.closed and peer.img == original_image and original_image:failed(),
+      "repair replaced another caller's image"
+    )
+    local replacement = repaired.objects[1].img
+    backend.update(repaired, poster)
+    assert(repaired.objects[1].img == replacement, "refresh converted the repaired file twice")
+    peer:close()
+    backend.cleanup(repaired)
+
+    local literal = make_content "bad-%1-$literal"
+    local literal_path = literal.image_placements[1].path
+    assert(vim.fn.writefile({ "broken JPEG" }, literal_path) == 0)
+    apply(literal)
+    local literal_owner = backend.setup(win, literal, ns)
+    owners[#owners + 1] = literal_owner
+    wait_for(function()
+      return messages[#messages].message:find(literal_path, 1, true)
+    end, "conversion diagnostics lost the literal filename")
+    backend.cleanup(literal_owner)
+
+    -- An external conversion may still be pending when md-render opens the repaired file.
+    for _, case in ipairs { "repaired", "broken", "pending", "retired" } do
+      local fixed = case ~= "broken"
+      local pending = case == "pending" or case == "retired"
+      local external = make_content("external-" .. case)
+      local src = external.image_placements[1].path
+      assert(vim.fn.writefile({ "broken JPEG" }, src) == 0)
+      hold_src, finish = pending and src or nil, nil
+      local outside = Snacks.image.placement.new(buf, src, { inline = true, pos = { 1, 0 } })
+      wait_for(function()
+        return finish or outside.img:failed()
+      end, "the external converter did not read the original file")
+      if case == "retired" then outside:close() end
+      local failed = outside.img
+      local before = conversions
+      if fixed then assert(vim.uv.fs_copyfile(root .. "/assets/demo/test.jpg", src)) end
+      apply(external)
+      local owner = backend.setup(win, external, ns)
+      owners[#owners + 1] = owner
+      if pending then
+        wait_for(function()
+          return owner.objects[1]
+        end, "md-render did not join the external conversion")
+        assert(owner.objects[1].img == failed and not failed:failed(), "joining in-flight work spawned another image")
+        finish()
+        wait_for(function()
+          return failed:failed()
+        end, "the external failure did not settle")
+        backend.update(owner, external)
+      end
+      wait_for(function()
+        local obj = owner.objects[1]
+        return obj and (obj:ready() or obj.img:failed())
+      end, "md-render did not check the current file")
+      local checked = owner.objects[1].img
+      assert(checked ~= failed and checked:ready() == fixed, "md-render adopted an external failure in " .. case)
+      for _ = 1, 3 do
+        backend.update(owner, external)
+        assert(owner.objects[1].img == checked, "refresh lost the result for the current file")
+      end
+      backend.cleanup(owner)
+      owner = backend.setup(win, external, ns)
+      owners[#owners + 1] = owner
+      wait_for(function()
+        return owner.objects[1]
+      end, "the externally opened file did not reopen")
+      assert(owner.objects[1].img == checked and conversions == before + 1, "reopening retried unchanged bytes")
+      assert(
+        (not outside.closed) == (case ~= "retired") and outside.img == failed and failed:failed(),
+        "md-render reset another caller's image"
+      )
+      backend.cleanup(owner)
+      outside:close()
+    end
+
     spawn.new = function(opts)
       local proc = spawn_new(opts)
       proc.run = function(self)
@@ -481,6 +725,7 @@ do
       end
       return proc
     end
+    local before_retiring = #messages
     for _, retire in ipairs { "rebuild", "cleanup" } do
       media = make_content("late-" .. retire)
       apply(media)
@@ -506,7 +751,7 @@ do
       end, "retired conversion did not finish")
       vim.wait(30)
       old:error() -- A placement error callback captured before teardown must also be harmless.
-      assert(#messages == 1, "retired conversion emitted a warning")
+      assert(#messages == before_retiring, "retired conversion emitted a warning")
       assert(vim.api.nvim_buf_get_changedtick(buf) == tick, "retired conversion modified new content")
       assert(vim.deep_equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), fresh.lines), "old conversion changed text")
       assert(

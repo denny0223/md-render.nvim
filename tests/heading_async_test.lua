@@ -206,7 +206,7 @@ local ok, err = pcall(function()
       if url == "https://example.invalid/review.png" then return cached and png or nil end
       return resolve(url)
     end
-    image.download_async = function(_, callback)
+    image.download_preview_async = function(_, callback)
       downloads = downloads + 1
       _G.download = callback
     end

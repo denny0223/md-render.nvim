@@ -155,7 +155,7 @@ jobs:
             git init "$MD_RENDER_TELESCOPE_PATH"
             git -C "$MD_RENDER_TELESCOPE_PATH" remote add origin https://github.com/nvim-telescope/telescope.nvim.git
             # renovate: datasource=github-tags depName=nvim-telescope/telescope.nvim
-            revision=v0.2.1
+            revision=v0.2.2
             git -C "$MD_RENDER_TELESCOPE_PATH" fetch --depth=1 origin "$revision"
             git -C "$MD_RENDER_TELESCOPE_PATH" checkout --detach FETCH_HEAD
             git -C "$MD_RENDER_TELESCOPE_PATH" rev-parse HEAD

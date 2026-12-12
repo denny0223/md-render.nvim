@@ -960,7 +960,18 @@ with_support(true, function()
   local col = out.text_placements[1].col
   for _, enabled in ipairs { false, true } do
     vim.wo[win].cursorline = enabled
-    for _, option in ipairs { "line", "screenline", "both", "number" } do
+    for option, highlights_text in pairs {
+      line = true,
+      screenline = true,
+      both = true,
+      number = false,
+      [",number"] = false,
+      ["number,"] = false,
+      ["number,number"] = false,
+      ["number,screenline"] = true,
+      [",both,"] = true,
+      [","] = true,
+    } do
       vim.wo[win].cursorlineopt = option
       for _, case in ipairs {
         { row + 1, 0, 1 }, -- left margin
@@ -971,6 +982,13 @@ with_support(true, function()
         vim.api.nvim_win_set_cursor(win, { case[1], case[2] })
         text_size.paint(state)
         assert_eq(#state.drawn, case[3], "cursor entry reveals text while heading margins retain scaling")
+        local marks = state.cursorline_ns and vim.api.nvim_buf_get_extmarks(buf, state.cursorline_ns, 0, -1, {}) or {}
+        if enabled and highlights_text and case[2] == 0 then
+          assert_eq(#marks, 1, "only the sibling row needs an extra CursorLine")
+          assert_eq(marks[1] and marks[1][2], case[1] == row + 1 and row + 1 or row, "correct CursorLine sibling")
+        else
+          assert_eq(#marks, 0, "ordinary text or number-only cursorline clears the band")
+        end
       end
     end
   end
@@ -997,13 +1015,21 @@ with_support(true, function()
   assert_eq(#state.drawn, 0, "external yank feedback stays visible")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 
+  local function band_row()
+    return vim.api.nvim_buf_get_extmark_by_id(buf, state.cursorline_ns, 1, {})[1]
+  end
+  vim.wo[win].cursorline, vim.wo[win].cursorlineopt = true, "line"
+  vim.api.nvim_win_set_cursor(win, { row + 2, 0 })
+  text_size.paint(state)
+  assert_eq(band_row(), row, "the lower margin highlights the heading above it")
   vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { line_hl_group = "ErrorMsg", priority = 10 })
   text_size.paint(state)
   assert_eq(#state.drawn, 0, "line diagnostics remain visible under the heading text")
+  assert_eq(band_row(), nil, "the extended cursor line yields to the diagnostic")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { sign_text = "!" })
   text_size.paint(state)
-  assert_eq(#state.drawn, 1, "a gutter sign leaves the heading enlarged")
+  assert_eq(band_row(), row, "a gutter sign leaves the heading and cursor line intact")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 
   vim.fn.sign_define("HeadingLine", { linehl = "ErrorMsg" })
@@ -1019,9 +1045,40 @@ with_support(true, function()
   vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = { { { "diagnostic", "ErrorMsg" } } } })
   text_size.paint(state)
   assert_eq(#state.drawn, 0, "scaled text cannot cover a virtual line between the two rows")
+  assert_eq(band_row(), nil, "the band cannot jump over a virtual line")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   text_size.paint(state)
-  assert_eq(#state.drawn, 1, "the heading returns when its rows are adjacent")
+  assert_eq(band_row(), row + 1, "adjacent heading rows recover their band")
+  local line_hl = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x303030 })
+  vim.wo[win].colorcolumn = "+1,999"
+  text_size.paint(state)
+  assert_eq(band_row(), row + 1, "inactive and offscreen column guides leave both rows highlighted")
+  vim.bo[buf].textwidth = 40
+  text_size.paint(state)
+  assert_eq(band_row(), nil, "a low-priority band preserves the visible column guide")
+  vim.api.nvim_set_hl(0, "CursorLine", { underline = true })
+  text_size.paint(state)
+  assert_eq(band_row(), row + 1, "an underline can extend without covering the column background")
+  local guide = vim.api.nvim_get_hl(0, { name = "ColorColumn", link = false })
+  vim.api.nvim_set_hl(0, "ColorColumn", { undercurl = true })
+  text_size.paint(state)
+  assert_eq(band_row(), nil, "a plain underline cannot replace a column guide's curl")
+  vim.api.nvim_set_hl(0, "ColorColumn", { reverse = true })
+  vim.api.nvim_set_hl(0, "CursorLine", { underline = true, nocombine = true })
+  text_size.paint(state)
+  assert_eq(band_row(), nil, "a non-combining underline must not erase a reverse column guide")
+  vim.api.nvim_set_hl(0, "ColorColumn", { fg = 0x888888 })
+  vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x303030 })
+  text_size.paint(state)
+  assert_eq(band_row(), row + 1, "a foreground-only guide can coexist with the band")
+  vim.api.nvim_set_hl(0, "ColorColumn", guide)
+  vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x303030, fg = 0xeeeeee })
+  text_size.paint(state)
+  assert_eq(band_row(), row + 1, "a high-priority cursor line already covers the column guide")
+  vim.wo[win].colorcolumn, vim.bo[buf].textwidth = "", 0
+  vim.api.nvim_set_hl(0, "CursorLine", line_hl)
+  vim.wo[win].cursorline, vim.wo[win].cursorlineopt = cursorline, cursorlineopt
 
   local pattern, hlsearch = vim.fn.getreg "/", vim.v.hlsearch
   vim.fn.setreg("/", "Feedback")
@@ -1062,6 +1119,51 @@ with_support(true, function()
   assert_eq(#state.drawn, 1, "a search skips removed heading rows during a rebuild")
   vim.cmd "nohlsearch"
 
+  local wrapped = render({ "# " .. string.rep("wrapped heading ", 5) }, { max_width = 38, indent = "  " })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, wrapped.lines)
+  state = text_size.refresh(state, win, wrapped)
+  local second = wrapped.text_placements[2].line
+  vim.wo[win].cursorline, vim.wo[win].cursorlineopt = true, "line"
+  vim.api.nvim_win_set_cursor(win, { second + 1, 0 })
+  text_size.paint(state)
+  local line_style = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  vim.api.nvim_set_hl(0, "MdRenderH1", { bg = 0x848484 })
+  for _, high in ipairs { false, true } do
+    vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x303030, fg = high and 0xa0a0a0 or nil })
+    text_size.paint(state)
+    assert_eq(state.drawn[2].p, wrapped.text_placements[2], "the current segment stays enlarged")
+    for _, drawn in ipairs(state.drawn) do
+      local expected = high and drawn.p == wrapped.text_placements[2] and "48;2;48;48;48" or "48;2;132;132;132"
+      assert_true(drawn.styles[1]:find(expected, 1, true), "cursorline color respects both heading priority and wrap")
+    end
+  end
+  vim.api.nvim_set_hl(0, "MdRenderH1", { fg = 0x123456, bold = true, nocombine = true })
+  vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x303030, underline = true })
+  text_size.paint(state)
+  local sgr = state.drawn[2].styles[1]
+  assert_true(sgr:find("48;2;48;48;48", 1, true), "nocombine still inherits the cursor line background")
+  assert_true(not sgr:find("\27[4m", 1, true), "nocombine suppresses the lower priority underline")
+  vim.api.nvim_set_hl(0, "CursorLine", { fg = 0xa0a0a0, underline = true, nocombine = true })
+  text_size.paint(state)
+  sgr = state.drawn[2] and state.drawn[2].styles[1]
+  assert_true(sgr and sgr:find("\27[4m", 1, true), "a foreground raises the cursor line above the heading")
+  assert_true(sgr and not sgr:find("\27[1m", 1, true), "the higher priority nocombine suppresses heading bold")
+  vim.api.nvim_set_hl(0, "CursorLine", line_style)
+  vim.api.nvim_set_hl(0, "MdRenderH1", style)
+  text_size.paint(state)
+  local nsid = state.cursorline_ns
+  assert_eq(vim.api.nvim_buf_get_extmarks(buf, nsid, 0, -1, {})[1][2], second + 1, "wrapped heading's own row pair")
+  vim.cmd "vsplit"
+  text_size.paint(state)
+  assert_eq(#vim.api.nvim_buf_get_extmarks(buf, nsid, 0, -1, {}), 0, "inactive split releases its extended band")
+  vim.cmd "close"
+  text_size.paint(state)
+  assert_true(vim.deep_equal(vim.api.nvim__ns_get(nsid).wins, { win }), "band applies only to the owner window")
+  vim.cmd "normal! v"
+  text_size.paint(state)
+  assert_eq(#vim.api.nvim_buf_get_extmarks(buf, nsid, 0, -1, {}), 0, "Visual mode from the margin clears the band")
+  vim.cmd("normal! " .. vim.keycode "<Esc>")
+  vim.wo[win].cursorline, vim.wo[win].cursorlineopt = cursorline, cursorlineopt
   vim.fn.setreg("/", pattern)
   vim.v.hlsearch = hlsearch
   text_size.detach(state)
@@ -1102,7 +1204,41 @@ with_support(true, function()
   text_size.paint(state)
   assert_eq(#state.drawn, 2, "moving the source cursor onto a heading keeps both headings enlarged")
 
+  -- Changing CursorLine in place must update the priority of the other row.
   vim.api.nvim_set_current_win(session.win)
+  vim.wo.cursorline, vim.wo.cursorlineopt = true, "line"
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  local line = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  local bg = vim.api.nvim_get_hl(0, { name = "MdRenderDetailsBg", link = false })
+  vim.api.nvim_set_hl(0, "MdRenderDetailsBg", { bg = 0x223344 })
+  vim.api.nvim__inspect_cell(1, 0, 0) -- enable hlstate before drawing
+  for _, high in ipairs { false, true, false } do
+    vim.api.nvim_set_hl(0, "CursorLine", { bg = 0x432112, fg = high and 0xeeeeee or nil })
+    text_size.paint(state)
+    local expected = high and "48;2;67;33;18" or "48;2;34;51;68"
+    assert_true(state.drawn[1].styles[1]:find(expected, 1, true), "scaled text follows the details margin")
+    vim.cmd "redraw!"
+    local pos = vim.fn.screenpos(0, row + 1, session.content.text_placements[1].col + 1)
+    local top = pos.row
+    local glyph = vim.api.nvim__inspect_cell(1, top - 1, pos.col - 1)
+    assert_eq(glyph[2].background, high and 0x432112 or 0x223344, "Neovim and scaled heading backgrounds agree")
+    for r = top - 1, top do
+      local cell = vim.api.nvim__inspect_cell(1, r, vim.fn.screenpos(0, row + 1, 1).col - 1)
+      assert_eq(cell[2].background, high and 0x432112 or 0x223344, "CursorLine priority in the details margin")
+    end
+  end
+  vim.api.nvim_set_hl(0, "CursorLine", line)
+  vim.api.nvim_set_hl(0, "MdRenderDetailsBg", bg)
+
+  -- :edit! clears the buffer before the preview restores it and rejects the reload.
+  text_size.paint(state)
+  local ok, err = pcall(vim.cmd, "edit!")
+  assert_true(not ok and err:find("reload the source buffer", 1, true), "the preview rejects a direct reload")
+  text_size.paint(state)
+  marks = vim.api.nvim_buf_get_extmarks(session.buf, state.cursorline_ns, 0, -1, {})
+  assert_eq(marks[1] and marks[1][2], row + 1, "a restored buffer needs a fresh band at the same position")
+
+  -- Deleting a later heading must not stop cleanup or the surviving band.
   vim.api.nvim_buf_set_lines(source, 6, -1, false, {})
   session:refresh_source()
   session:rebuild()
@@ -1110,6 +1246,8 @@ with_support(true, function()
   vim.cmd "redraw!"
   text_size.paint(state)
   assert_eq(#state.drawn, 1, "a shorter document keeps the surviving heading enlarged")
+  marks = vim.api.nvim_buf_get_extmarks(session.buf, state.cursorline_ns, 0, -1, {})
+  assert_eq(marks[1] and marks[1][2], row + 1, "the remaining heading recovers its extended band")
   vim.api.nvim_win_close(session.win, true)
   vim.api.nvim_win_set_buf(0, previous)
   vim.api.nvim_buf_delete(source, { force = true })

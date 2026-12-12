@@ -516,27 +516,58 @@ end
 
 local _sgr_cache = {}
 
+-- :help hl-CursorLine: a foreground puts it above all syntax, otherwise below.
+local function cursorline_priority(hl)
+  return (hl.fg or hl.ctermfg) and 0xffff or 0
+end
+
+local function combine_hl(lower, higher)
+  -- nocombine replaces text attributes, but still inherits unspecified colors.
+  if higher.nocombine then lower = { fg = lower.fg, bg = lower.bg, sp = lower.sp, blend = lower.blend } end
+  local hl = vim.tbl_extend("force", lower, higher)
+  hl.default, hl.cterm, hl.ctermfg, hl.ctermbg = nil, nil, nil, nil
+  return hl
+end
+
+local function container_style(p)
+  local style
+  for _, group in ipairs(p.line_highlights or {}) do
+    if group.hl_eol and group.end_col == -1 and group.col <= p.col then
+      style = combine_hl(style or {}, vim.api.nvim_get_hl(0, { name = group.hl, link = false }))
+    end
+  end
+  return style
+end
+
 --- Resolve a highlight group to an SGR prefix. OSC 66 text bypasses Neovim's
 --- own cell attributes, so fg/bg have to be re-stated explicitly — including
 --- the background, or the scaled block would show the terminal's default
 --- background instead of the float's.
 ---@param hl_name string|string[]
 ---@param normal_name string
+---@param container? table
+---@param cursorline? table
 ---@return string?
-local function sgr_for(hl_name, normal_name)
+local function sgr_for(hl_name, normal_name, container, cursorline)
   local groups = type(hl_name) == "table" and hl_name or { hl_name }
   local hl = {}
   for _, name in ipairs(groups) do
-    local style = vim.api.nvim_get_hl(0, { name = name, link = false })
-    hl = style.nocombine and style or vim.tbl_extend("force", hl, style)
+    hl = combine_hl(hl, vim.api.nvim_get_hl(0, { name = name, link = false }))
+  end
+  if container then hl = combine_hl(hl, container) end
+  if cursorline then
+    if cursorline_priority(cursorline) > 0 then
+      hl = combine_hl(hl, cursorline)
+    else
+      hl = combine_hl(cursorline, hl)
+    end
+  end
+  if normal_name == "NormalFloat" then
+    hl = combine_hl(vim.api.nvim_get_hl(0, { name = normal_name, link = false }), hl)
   end
   hl.nocombine = nil
-  if normal_name == "NormalFloat" then
-    hl = vim.tbl_extend("force", vim.api.nvim_get_hl(0, { name = normal_name, link = false }), hl)
-  end
   local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
   hl.fg, hl.bg = hl.fg or normal.fg, hl.bg or normal.bg
-  hl.default, hl.cterm, hl.ctermfg, hl.ctermbg = nil, nil, nil, nil
   if hl.blend == 0 then hl.blend = nil end
   local supported =
     { fg = true, bg = true, sp = true, bold = true, italic = true, underline = true, strikethrough = true }
@@ -608,6 +639,7 @@ end
 ---@field num integer? fractional numerator passed as `n=`
 ---@field den integer? fractional denominator passed as `d=`
 ---@field hl string highlight group the SGR prefix is derived from
+---@field line_highlights? MdRender.Highlight.Group[] final buffer styles including containers
 ---@field normal? string base highlight group for image text overlays
 ---@field raster? table shaped image and glyph positions
 ---@field icon string? level icon glyph, on the first line of a heading only
@@ -619,6 +651,8 @@ end
 ---@field image_headings? false
 ---@field placements MdRender.TextPlacement[]
 ---@field win integer
+---@field cursorline_ns? integer window-scoped highlight for the other row of a scaled heading
+---@field cursorline_peer? { row: integer, priority: integer, tick: integer }
 ---@field redraw_timer any?
 ---@field keepalive_timer any? re-asserts the runs against repaints we cannot see
 ---@field autocmd_ids integer[]
@@ -630,6 +664,18 @@ end
 ---@field owes_invalidate boolean? a write went out without clearing what it replaced
 ---@field last_event_at integer? loop time of the last repaint request
 
+-- A rebuild can remove a previously painted row before its cleanup runs.
+local function previous_position(state, p)
+  if
+    not vim.api.nvim_win_is_valid(state.win)
+    or vim.api.nvim_win_get_buf(state.win) ~= state.buf
+    or p.line >= vim.api.nvim_buf_line_count(state.buf)
+  then
+    return { row = 0, col = 0 }
+  end
+  return vim.fn.screenpos(state.win, p.line + 1, p.col + 1)
+end
+
 --- Restore Neovim's text without clearing other headings or images. Both the
 --- TUI and tmux cache ordinary cells, so invalidate the affected tmux cells
 --- through its normal input and force Neovim to resend those buffer rows.
@@ -639,7 +685,7 @@ local function invalidate(state, erased)
     local out, first, last = {}, math.huge, 0
     local left, right, top, bottom = M.text_area(state.win)
     for _, d in ipairs(erased) do
-      local pos = vim.fn.screenpos(state.win, d.p.line + 1, d.p.col + 1)
+      local pos = previous_position(state, d.p)
       local col = math.max(left, pos.col)
       local width = math.min(right, pos.col + d.p.width - 1) - col + 1
       if pos.row > 0 and width > 0 then
@@ -718,6 +764,37 @@ function M.text_area(win)
   return left, right, top, top + wininfo.height - 1
 end
 
+local function number_only_cursorline(option)
+  local has_number = false
+  for part in option:gmatch "[^,]+" do
+    if part ~= "number" then return false end
+    has_number = true
+  end
+  return has_number
+end
+
+-- A low-priority range still paints over ColorColumn, unlike the native cursor line.
+local function margin_cursorline(win, width)
+  if not vim.wo[win].cursorline or number_only_cursorline(vim.wo[win].cursorlineopt) then return end
+  local hl = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  local guides = vim.wo[win].colorcolumn
+  if guides ~= "" and cursorline_priority(hl) == 0 then
+    local guide = vim.api.nvim_get_hl(0, { name = "ColorColumn", link = false })
+    -- Neovim draws only one underline style, even when the attribute names differ.
+    local competing_line = hl.underline
+      and (guide.undercurl or guide.underdouble or guide.underdashed or guide.underdotted)
+    if not competing_line and vim.deep_equal(combine_hl(guide, hl), combine_hl(hl, guide)) then return hl end
+    local left, tw = vim.fn.winsaveview().leftcol, vim.bo.textwidth
+    for value in guides:gmatch "[^,]+" do
+      local col = tonumber(value)
+      if not col then break end
+      if value:match "^[+-]" then col = tw > 0 and tw + col or 0 end
+      if col > left and col <= left + width then return end
+    end
+  end
+  return hl
+end
+
 --- Compute where every placement would be drawn right now.
 ---@param state MdRender.TextSizeState
 ---@return { p: MdRender.TextPlacement, row: integer, col: integer }[]
@@ -753,16 +830,8 @@ local function visible_placements(state)
     cursor.col = cursor.col + pos[4] -- include virtualedit's offset past the line
   end
   local out = {}
+  local line_count = vim.api.nvim_buf_line_count(buf)
   for _, p in ipairs(state.placements) do
-    local sgr = sgr_for(p.hl, p.normal or "Normal")
-    local styles = {}
-    for index, run in ipairs(p.runs) do
-      styles[index] = sgr_for(run.hl or p.hl, p.normal or "Normal")
-      if not styles[index] then
-        sgr = nil
-        break
-      end
-    end
     -- Guard against a layout that moved without us being told. Placements are
     -- anchored to rendered line numbers, and anything that rebuilds the content
     -- (an image finishing its download and changing height, a fold, a live
@@ -772,7 +841,7 @@ local function visible_placements(state)
     -- drawing. A skipped placement changes the layout key, which triggers the
     -- cleanup path and lets the next paint recover.
     local line = vim.api.nvim_buf_get_lines(buf, p.line, p.line + 1, false)[1]
-    local anchored = line ~= nil and line:sub(p.col + 1, p.col + #p.text) == p.text
+    local anchored = p.line + p.scale <= line_count and line:sub(p.col + 1, p.col + #p.text) == p.text
 
     local pos = anchored and vim.fn.screenpos(win, p.line + 1, p.col + 1) or { row = 0 }
     -- row 0 = the line is not currently displayed (scrolled off or folded).
@@ -785,11 +854,8 @@ local function visible_placements(state)
       -- Keyboard coordinates follow the ordinary text grid. Keep margins
       -- enlarged, but reveal text before the cursor enters the painted cells.
       -- Mouse gestures use their existing projected coordinates instead.
-      local feedback = cursor
-        and cursor.row >= pos.row
-        and cursor.row < pos.row + p.scale
-        and cursor.col >= pos.col
-        and cursor.col < pos.col + p.width
+      local on_segment = cursor and cursor.row >= pos.row and cursor.row < pos.row + p.scale
+      local feedback = on_segment and cursor.col >= pos.col and cursor.col < pos.col + p.width
       for row = p.line, p.line + p.scale - 1 do
         feedback = feedback or protected[row]
       end
@@ -800,7 +866,29 @@ local function visible_placements(state)
           bottom = pos.row + p.scale - 1,
           right = pos.col + p.width - 1,
         }, overlays)
-      if sgr and fits_vertically and fits_horizontally and not feedback then
+      -- Virtual lines between the reserved rows would be covered by OSC 66.
+      if
+        fits_vertically
+        and fits_horizontally
+        and not feedback
+        and vim.api.nvim_win_text_height(win, { start_row = p.line, start_vcol = 0, end_row = p.line + 1 }).all == 2
+      then
+        local cursorline = on_segment and cursor.col < pos.col and margin_cursorline(win, right - left + 1)
+        local peer
+        if cursorline then
+          peer = {
+            row = cursor.row == pos.row and p.line + 1 or p.line,
+            priority = cursorline_priority(cursorline),
+            tick = vim.api.nvim_buf_get_changedtick(buf), -- a reload can move the mark without moving the cursor
+          }
+        end
+        local container = container_style(p)
+        local sgr = sgr_for(p.hl, p.normal or "Normal", container, cursorline)
+        local styles = {}
+        for index, run in ipairs(p.runs) do
+          styles[index] = sgr_for(run.hl or p.hl, p.normal or "Normal", container, cursorline)
+          if not styles[index] then sgr = nil end
+        end
         -- The icon sits to the left of the text on the same line, so it is
         -- inside the window whenever the text is — unless the window is
         -- scrolled horizontally, which `screenpos` reports by putting it on
@@ -823,7 +911,12 @@ local function visible_placements(state)
             icon_col = ipos.col
           end
         end
-        table.insert(out, { p = p, row = pos.row, col = pos.col, icon_col = icon_col, sgr = sgr, styles = styles })
+        if sgr then
+          table.insert(
+            out,
+            { p = p, row = pos.row, col = pos.col, icon_col = icon_col, sgr = sgr, styles = styles, peer = peer }
+          )
+        end
       end
     end
   end
@@ -873,6 +966,30 @@ local function position(row, col, ctx)
   return string.format("\x1b[%d;%dH", row + (ctx and ctx.top or 0), col + (ctx and ctx.left or 0))
 end
 
+-- Only the sibling row needs decoration. Neovim already paints the actual
+-- cursor line. Avoid touching the extmark on an unchanged keepalive repaint.
+local function set_cursorline_row(state, peer)
+  if vim.deep_equal(peer, state.cursorline_peer) then return end
+  if peer then
+    if not state.cursorline_ns then
+      state.cursorline_ns = state.key_ns -- the existing per-window namespace has no other marks
+      vim.api.nvim__ns_set(state.cursorline_ns, { wins = { state.win } })
+    end
+    -- A sign's line_hl_group would override even higher-priority text highlights.
+    vim.api.nvim_buf_set_extmark(state.buf, state.cursorline_ns, peer.row, 0, {
+      id = 1,
+      end_row = peer.row + 1,
+      end_col = 0,
+      hl_group = "CursorLine",
+      hl_eol = true,
+      priority = peer.priority,
+    })
+  elseif vim.api.nvim_buf_is_valid(state.buf) then
+    vim.api.nvim_buf_del_extmark(state.buf, state.cursorline_ns, 1)
+  end
+  state.cursorline_peer = peer
+end
+
 --- Write the runs for `drawn` where they currently sit.
 ---@param state MdRender.TextSizeState
 ---@param drawn { p: MdRender.TextPlacement, row: integer, col: integer, icon_col: integer? }[]
@@ -881,6 +998,11 @@ local function write_runs(state, drawn)
   local ctx = transport(state)
   if state.closed or not can_draw(ctx) then return end
   state.drawn = drawn
+  local peer
+  for _, d in ipairs(drawn) do
+    peer = peer or d.peer
+  end
+  set_cursorline_row(state, peer)
   if #drawn == 0 then return end
   local out = {}
   for _, d in ipairs(drawn) do
@@ -961,7 +1083,10 @@ end
 function M.paint(state)
   if not state or state.closed or not vim.api.nvim_win_is_valid(state.win) then return end
   local ctx = transport(state)
-  if state.closed or not can_draw(ctx) or not M.supports() then return end
+  if state.closed or not can_draw(ctx) or not M.supports() then
+    set_cursorline_row(state, nil)
+    return
+  end
 
   local drawn = visible_placements(state)
   local erased = state.erased
@@ -1001,7 +1126,7 @@ function M.paint(state)
       if current and not erased and (current.row ~= old.row or current.col ~= old.col) then
         cleanup, restore = true, nil -- old screen positions were not erased
         break
-      elseif not current and vim.fn.screenpos(state.win, old.p.line + 1, old.p.col + 1).row > 0 then
+      elseif not current and previous_position(state, old.p).row > 0 then
         cleanup = true
         table.insert(restore, old)
       end
@@ -1096,8 +1221,11 @@ end
 --- Re-send what we believe is already on screen.
 ---@param state MdRender.TextSizeState
 local function reassert(state)
-  if state.closed or not vim.api.nvim_win_is_valid(state.win) then return end
-  if not can_draw(transport(state)) then return end
+  if state.closed then return end
+  if not vim.api.nvim_win_is_valid(state.win) or not can_draw(transport(state)) then
+    set_cursorline_row(state, nil)
+    return
+  end
   local now = vim.uv.now()
   if state.last_reassert_at and (now - state.last_reassert_at) < REASSERT_GAP_MS then return end
   state.last_reassert_at = now
@@ -1228,7 +1356,11 @@ vim.api.nvim_create_autocmd({ "FocusLost", "FocusGained" }, {
     tmux_focused = ev.event == "FocusGained"
     for _, state in pairs(active) do
       transport(state)
-      if tmux_focused then schedule_paint(state) end
+      if tmux_focused then
+        schedule_paint(state)
+      else
+        set_cursorline_row(state, nil)
+      end
     end
   end,
 })
@@ -1267,7 +1399,7 @@ local function ensure_redraw_notification()
         local ctx = transport(st)
         if not st.closed and can_draw(ctx) then
           erase_runs(st, ctx, function(d)
-            local pos = vim.fn.screenpos(st.win, d.p.line + 1, d.p.col + 1)
+            local pos = previous_position(st, d.p)
             return pos.row ~= d.row or pos.col ~= d.col
           end)
         end
@@ -1485,6 +1617,7 @@ function M.refresh(state, win, content)
     M.detach(state)
     return nil
   end
+  set_cursorline_row(state, nil)
   state.gesture, state.press, state.dragged = nil, nil, nil
   state.placements = content.text_placements
   state.content, state.buf = content, vim.api.nvim_win_get_buf(win)
@@ -1503,6 +1636,7 @@ end
 function M.detach(state)
   if not state then return end
   if state.image_headings then return require("md-render.heading_image").detach(state) end
+  set_cursorline_row(state, nil)
   state.closed = true
   if state.key_ns then vim.on_key(nil, state.key_ns) end
   state.drawn, state.erased = nil, nil

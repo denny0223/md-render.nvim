@@ -813,7 +813,14 @@ local function visible_placements(state)
           bottom = pos.row + p.scale - 1,
           right = pos.col + p.width - 1,
         }, overlays)
-      if sgr and fits_vertically and fits_horizontally and not feedback then
+      -- Virtual lines between the reserved rows would be covered by OSC 66.
+      if
+        sgr
+        and fits_vertically
+        and fits_horizontally
+        and not feedback
+        and vim.api.nvim_win_text_height(win, { start_row = p.line, start_vcol = 0, end_row = p.line + 1 }).all == 2
+      then
         -- The icon sits to the left of the text on the same line, so it is
         -- inside the window whenever the text is — unless the window is
         -- scrolled horizontally, which `screenpos` reports by putting it on

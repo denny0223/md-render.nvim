@@ -996,6 +996,33 @@ with_support(true, function()
   text_size.paint(state)
   assert_eq(#state.drawn, 0, "external yank feedback stays visible")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+
+  vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { line_hl_group = "ErrorMsg", priority = 10 })
+  text_size.paint(state)
+  assert_eq(#state.drawn, 0, "line diagnostics remain visible under the heading text")
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { sign_text = "!" })
+  text_size.paint(state)
+  assert_eq(#state.drawn, 1, "a gutter sign leaves the heading enlarged")
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+
+  vim.fn.sign_define("HeadingLine", { linehl = "ErrorMsg" })
+  for _, offset in ipairs { 2, 0, 1 } do
+    local id = vim.fn.sign_place(0, "", "HeadingLine", buf, { lnum = row + offset + 1 })
+    text_size.paint(state)
+    assert_eq(#state.drawn, offset == 2 and 1 or 0, "an ungrouped sign protects only its own rows")
+    vim.fn.sign_unplace("", { buffer = buf, id = id })
+  end
+  vim.fn.sign_undefine "HeadingLine"
+
+  vim.api.nvim_win_set_cursor(win, { row + 1, 0 })
+  vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = { { { "diagnostic", "ErrorMsg" } } } })
+  text_size.paint(state)
+  assert_eq(#state.drawn, 0, "scaled text cannot cover a virtual line between the two rows")
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  text_size.paint(state)
+  assert_eq(#state.drawn, 1, "the heading returns when its rows are adjacent")
+
   local pattern, hlsearch = vim.fn.getreg "/", vim.v.hlsearch
   vim.fn.setreg("/", "Feedback")
   vim.v.hlsearch = 1
@@ -1043,7 +1070,8 @@ with_support(true, function()
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
--- Rebuilding a shorter split preview retires only the deleted heading.
+-- In a split, the source shadow belongs to the preview. Unlike a diagnostic
+-- it must not shrink the heading as the user moves through the source.
 with_support(true, function()
   text_size.setup { enabled = true }
   local preview = require "md-render.preview"
@@ -1066,8 +1094,14 @@ with_support(true, function()
   preview.split()
   local session = preview._toggle_sessions[source]
   local state = session.text_size_state
+  local row = session.content.text_placements[1].line
+  local shadow = vim.api.nvim_create_namespace "md_render_shadow"
+  session._shadow_recompute()
+  local marks = vim.api.nvim_buf_get_extmarks(session.buf, shadow, { row, 0 }, { row, -1 }, {})
+  assert_eq(#marks, 1, "source shadow covers the first heading")
   text_size.paint(state)
-  assert_eq(#state.drawn, 2, "both headings are visible before the rebuild")
+  assert_eq(#state.drawn, 2, "moving the source cursor onto a heading keeps both headings enlarged")
+
   vim.api.nvim_set_current_win(session.win)
   vim.api.nvim_buf_set_lines(source, 6, -1, false, {})
   session:refresh_source()

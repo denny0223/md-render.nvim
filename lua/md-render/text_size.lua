@@ -516,27 +516,45 @@ end
 
 local _sgr_cache = {}
 
+local function combine_hl(lower, higher)
+  -- nocombine replaces text attributes, but still inherits unspecified colors.
+  if higher.nocombine then lower = { fg = lower.fg, bg = lower.bg, sp = lower.sp, blend = lower.blend } end
+  local hl = vim.tbl_extend("force", lower, higher)
+  hl.default, hl.cterm, hl.ctermfg, hl.ctermbg = nil, nil, nil, nil
+  return hl
+end
+
+local function container_style(p)
+  local style
+  for _, group in ipairs(p.line_highlights or {}) do
+    if group.hl_eol and group.end_col == -1 and group.col <= p.col then
+      style = combine_hl(style or {}, vim.api.nvim_get_hl(0, { name = group.hl, link = false }))
+    end
+  end
+  return style
+end
+
 --- Resolve a highlight group to an SGR prefix. OSC 66 text bypasses Neovim's
 --- own cell attributes, so fg/bg have to be re-stated explicitly — including
 --- the background, or the scaled block would show the terminal's default
 --- background instead of the float's.
 ---@param hl_name string|string[]
 ---@param normal_name string
+---@param container? table
 ---@return string?
-local function sgr_for(hl_name, normal_name)
+local function sgr_for(hl_name, normal_name, container)
   local groups = type(hl_name) == "table" and hl_name or { hl_name }
   local hl = {}
   for _, name in ipairs(groups) do
-    local style = vim.api.nvim_get_hl(0, { name = name, link = false })
-    hl = style.nocombine and style or vim.tbl_extend("force", hl, style)
+    hl = combine_hl(hl, vim.api.nvim_get_hl(0, { name = name, link = false }))
+  end
+  if container then hl = combine_hl(hl, container) end
+  if normal_name == "NormalFloat" then
+    hl = combine_hl(vim.api.nvim_get_hl(0, { name = normal_name, link = false }), hl)
   end
   hl.nocombine = nil
-  if normal_name == "NormalFloat" then
-    hl = vim.tbl_extend("force", vim.api.nvim_get_hl(0, { name = normal_name, link = false }), hl)
-  end
   local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
   hl.fg, hl.bg = hl.fg or normal.fg, hl.bg or normal.bg
-  hl.default, hl.cterm, hl.ctermfg, hl.ctermbg = nil, nil, nil, nil
   if hl.blend == 0 then hl.blend = nil end
   local supported =
     { fg = true, bg = true, sp = true, bold = true, italic = true, underline = true, strikethrough = true }
@@ -608,6 +626,7 @@ end
 ---@field num integer? fractional numerator passed as `n=`
 ---@field den integer? fractional denominator passed as `d=`
 ---@field hl string highlight group the SGR prefix is derived from
+---@field line_highlights? MdRender.Highlight.Group[] final buffer styles including containers
 ---@field normal? string base highlight group for image text overlays
 ---@field raster? table shaped image and glyph positions
 ---@field icon string? level icon glyph, on the first line of a heading only
@@ -767,15 +786,6 @@ local function visible_placements(state)
   local out = {}
   local line_count = vim.api.nvim_buf_line_count(buf)
   for _, p in ipairs(state.placements) do
-    local sgr = sgr_for(p.hl, p.normal or "Normal")
-    local styles = {}
-    for index, run in ipairs(p.runs) do
-      styles[index] = sgr_for(run.hl or p.hl, p.normal or "Normal")
-      if not styles[index] then
-        sgr = nil
-        break
-      end
-    end
     -- Guard against a layout that moved without us being told. Placements are
     -- anchored to rendered line numbers, and anything that rebuilds the content
     -- (an image finishing its download and changing height, a fold, a live
@@ -815,12 +825,18 @@ local function visible_placements(state)
         }, overlays)
       -- Virtual lines between the reserved rows would be covered by OSC 66.
       if
-        sgr
-        and fits_vertically
+        fits_vertically
         and fits_horizontally
         and not feedback
         and vim.api.nvim_win_text_height(win, { start_row = p.line, start_vcol = 0, end_row = p.line + 1 }).all == 2
       then
+        local container = container_style(p)
+        local sgr = sgr_for(p.hl, p.normal or "Normal", container)
+        local styles = {}
+        for index, run in ipairs(p.runs) do
+          styles[index] = sgr_for(run.hl or p.hl, p.normal or "Normal", container)
+          if not styles[index] then sgr = nil end
+        end
         -- The icon sits to the left of the text on the same line, so it is
         -- inside the window whenever the text is — unless the window is
         -- scrolled horizontally, which `screenpos` reports by putting it on
@@ -843,7 +859,9 @@ local function visible_placements(state)
             icon_col = ipos.col
           end
         end
-        table.insert(out, { p = p, row = pos.row, col = pos.col, icon_col = icon_col, sgr = sgr, styles = styles })
+        if sgr then
+          table.insert(out, { p = p, row = pos.row, col = pos.col, icon_col = icon_col, sgr = sgr, styles = styles })
+        end
       end
     end
   end

@@ -78,9 +78,10 @@ local function search_rows(state, placements)
   state.search_key, state.search_rows = key, {}
   if pattern == "" then return state.search_rows end
   vim.api.nvim_win_call(state.win, function()
+    local line_count = vim.api.nvim_buf_line_count(state.buf)
     for _, placement in ipairs(placements) do
       local row = placement.line + 1
-      if vim.fn.screenpos(state.win, row, 1).row > 0 then
+      if row <= line_count and vim.fn.screenpos(state.win, row, 1).row > 0 then
         local started = vim.uv.hrtime()
         local ok, matched = pcall(function()
           vim.api.nvim_win_set_cursor(state.win, { row, 0 })

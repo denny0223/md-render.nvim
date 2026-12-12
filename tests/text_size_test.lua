@@ -1022,12 +1022,64 @@ with_support(true, function()
   text_size.paint(state)
   assert_eq(#state.drawn, 0, "global highlight namespace keeps native text")
   vim.api.nvim_set_hl_ns(0)
+
+  -- Search may run before a shorter document replaces the old placements.
+  local shorter = render { "# Kept", "", "## Removed" }
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, shorter.lines)
+  state = text_size.refresh(state, win, shorter)
+  text_size.paint(state)
+  vim.api.nvim_buf_set_lines(buf, shorter.text_placements[2].line, -1, false, {})
+  vim.fn.setreg("/", "Removed")
+  vim.v.hlsearch = 1
+  text_size.paint(state)
+  assert_eq(#state.drawn, 1, "a search skips removed heading rows during a rebuild")
+  vim.cmd "nohlsearch"
+
   vim.fn.setreg("/", pattern)
   vim.v.hlsearch = hlsearch
   text_size.detach(state)
   vim.api.nvim_ui_send = send
   vim.api.nvim_win_set_buf(win, previous)
   vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+-- Rebuilding a shorter split preview retires only the deleted heading.
+with_support(true, function()
+  text_size.setup { enabled = true }
+  local preview = require "md-render.preview"
+  local previous, send = vim.api.nvim_get_current_buf(), vim.api.nvim_ui_send
+  vim.api.nvim_ui_send = function() end
+  local source = vim.api.nvim_create_buf(false, false)
+  vim.api.nvim_win_set_buf(0, source)
+  vim.bo.filetype = "markdown"
+  vim.api.nvim_buf_set_lines(source, 0, -1, false, {
+    "<details open>",
+    "<summary>Title</summary>",
+    "",
+    "# First",
+    "",
+    "</details>",
+    "",
+    "## Second",
+  })
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+  preview.split()
+  local session = preview._toggle_sessions[source]
+  local state = session.text_size_state
+  text_size.paint(state)
+  assert_eq(#state.drawn, 2, "both headings are visible before the rebuild")
+  vim.api.nvim_set_current_win(session.win)
+  vim.api.nvim_buf_set_lines(source, 6, -1, false, {})
+  session:refresh_source()
+  session:rebuild()
+  session:refresh_images()
+  vim.cmd "redraw!"
+  text_size.paint(state)
+  assert_eq(#state.drawn, 1, "a shorter document keeps the surviving heading enlarged")
+  vim.api.nvim_win_close(session.win, true)
+  vim.api.nvim_win_set_buf(0, previous)
+  vim.api.nvim_buf_delete(source, { force = true })
+  vim.api.nvim_ui_send = send
 end)
 
 -- A float over a heading is Neovim's to draw. Writing the run there painted

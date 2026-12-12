@@ -630,6 +630,18 @@ end
 ---@field owes_invalidate boolean? a write went out without clearing what it replaced
 ---@field last_event_at integer? loop time of the last repaint request
 
+-- A rebuild can remove a previously painted row before its cleanup runs.
+local function previous_position(state, p)
+  if
+    not vim.api.nvim_win_is_valid(state.win)
+    or vim.api.nvim_win_get_buf(state.win) ~= state.buf
+    or p.line >= vim.api.nvim_buf_line_count(state.buf)
+  then
+    return { row = 0, col = 0 }
+  end
+  return vim.fn.screenpos(state.win, p.line + 1, p.col + 1)
+end
+
 --- Restore Neovim's text without clearing other headings or images. Both the
 --- TUI and tmux cache ordinary cells, so invalidate the affected tmux cells
 --- through its normal input and force Neovim to resend those buffer rows.
@@ -639,7 +651,7 @@ local function invalidate(state, erased)
     local out, first, last = {}, math.huge, 0
     local left, right, top, bottom = M.text_area(state.win)
     for _, d in ipairs(erased) do
-      local pos = vim.fn.screenpos(state.win, d.p.line + 1, d.p.col + 1)
+      local pos = previous_position(state, d.p)
       local col = math.max(left, pos.col)
       local width = math.min(right, pos.col + d.p.width - 1) - col + 1
       if pos.row > 0 and width > 0 then
@@ -753,6 +765,7 @@ local function visible_placements(state)
     cursor.col = cursor.col + pos[4] -- include virtualedit's offset past the line
   end
   local out = {}
+  local line_count = vim.api.nvim_buf_line_count(buf)
   for _, p in ipairs(state.placements) do
     local sgr = sgr_for(p.hl, p.normal or "Normal")
     local styles = {}
@@ -772,7 +785,7 @@ local function visible_placements(state)
     -- drawing. A skipped placement changes the layout key, which triggers the
     -- cleanup path and lets the next paint recover.
     local line = vim.api.nvim_buf_get_lines(buf, p.line, p.line + 1, false)[1]
-    local anchored = line ~= nil and line:sub(p.col + 1, p.col + #p.text) == p.text
+    local anchored = p.line + p.scale <= line_count and line:sub(p.col + 1, p.col + #p.text) == p.text
 
     local pos = anchored and vim.fn.screenpos(win, p.line + 1, p.col + 1) or { row = 0 }
     -- row 0 = the line is not currently displayed (scrolled off or folded).
@@ -1001,7 +1014,7 @@ function M.paint(state)
       if current and not erased and (current.row ~= old.row or current.col ~= old.col) then
         cleanup, restore = true, nil -- old screen positions were not erased
         break
-      elseif not current and vim.fn.screenpos(state.win, old.p.line + 1, old.p.col + 1).row > 0 then
+      elseif not current and previous_position(state, old.p).row > 0 then
         cleanup = true
         table.insert(restore, old)
       end
@@ -1267,7 +1280,7 @@ local function ensure_redraw_notification()
         local ctx = transport(st)
         if not st.closed and can_draw(ctx) then
           erase_runs(st, ctx, function(d)
-            local pos = vim.fn.screenpos(st.win, d.p.line + 1, d.p.col + 1)
+            local pos = previous_position(st, d.p)
             return pos.row ~= d.row or pos.col ~= d.col
           end)
         end

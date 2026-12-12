@@ -1,5 +1,6 @@
 --- Shared text feedback for both heading renderers.
 local M = {}
+local SHADOW_NS = vim.api.nvim_create_namespace "md_render_shadow"
 local selection_modes = { v = true, V = true, ["\022"] = true, s = true, S = true, ["\019"] = true }
 
 --- Terminal overlays cannot resolve per-window or active namespace themes.
@@ -36,25 +37,35 @@ local function interaction_rows(state, selecting)
     local anchor, cursor = vim.fn.line "v" - 1, vim.fn.line "." - 1
     include(math.min(anchor, cursor), math.max(anchor, cursor))
   end
-  local scopes = {}
-  for _, mark in
-    ipairs(vim.api.nvim_buf_get_extmarks(state.buf, -1, { first, 0 }, { last, -1 }, {
+  local function marks(kind)
+    return vim.api.nvim_buf_get_extmarks(state.buf, -1, { first, 0 }, { last, -1 }, {
       details = true,
       overlap = true,
-      type = "highlight",
-    }))
-  do
+      type = kind,
+    })
+  end
+  local scopes = {}
+  local function visible(details)
+    local ns = details.ns_id
+    if details.invalid or ns == state.content.highlight_ns then return false end
+    if ns == 0 then return true end -- ungrouped :sign placements have no namespace to query
+    if not scopes[ns] then scopes[ns] = vim.api.nvim__ns_get(ns).wins or {} end
+    return #scopes[ns] == 0 or vim.list_contains(scopes[ns], state.win)
+  end
+  for _, mark in ipairs(marks "highlight") do
     local details = mark[4]
-    if details.ns_id ~= state.content.highlight_ns and not details.invalid then
-      local wins = scopes[details.ns_id]
-      if not wins then
-        wins = vim.api.nvim__ns_get(details.ns_id).wins or {}
-        scopes[details.ns_id] = wins
-      end
-      if #wins == 0 or vim.list_contains(wins, state.win) then
-        local finish = details.end_row or mark[2]
-        if details.end_col == 0 then finish = finish - 1 end
-        include(mark[2], finish)
+    if visible(details) then
+      local finish = details.end_row or mark[2]
+      if details.end_col == 0 then finish = finish - 1 end
+      include(mark[2], finish)
+    end
+  end
+  if not state.image_headings then
+    -- Whole-line diagnostics are signs and include their final row, even at column zero.
+    for _, mark in ipairs(marks "sign") do
+      local details = mark[4]
+      if details.line_hl_group and details.ns_id ~= SHADOW_NS and visible(details) then
+        include(mark[2], details.end_row or mark[2])
       end
     end
   end

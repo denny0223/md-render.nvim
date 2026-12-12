@@ -235,9 +235,15 @@ assert(
   "foreground startup must not need an initial FocusGained"
 )
 ctx.key = ctx.key .. ":updated"
+vim.wo.cursorline = true
+vim.api.nvim_win_set_cursor(win, { content.text_placements[1].line + 1, 0 })
 size.paint(state)
+assert(state.cursorline_peer, "the active pane highlights both heading rows")
 assert(redraws == 1 and not ordered_restore, "foreground context cleanup needs no output barrier")
 vim.api.nvim_exec_autocmds("FocusLost", { modeline = false })
+assert(not state.cursorline_peer, "focus loss immediately retires the extra cursor line")
+vim.wo.cursorline = false
+vim.api.nvim_win_set_cursor(win, { 1, 0 })
 assert(
   redraws == 2 and ordered_restore and state.drawn == nil and state.last_drawn == 0,
   "tmux owns cleanup after queued output on focus loss"

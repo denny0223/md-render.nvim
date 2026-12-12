@@ -47,7 +47,7 @@ local function interaction_rows(state, selecting)
   local scopes = {}
   local function visible(details)
     local ns = details.ns_id
-    if details.invalid or ns == state.content.highlight_ns then return false end
+    if details.invalid or ns == state.content.highlight_ns or ns == state.cursorline_ns then return false end
     if ns == 0 then return true end -- ungrouped :sign placements have no namespace to query
     if not scopes[ns] then scopes[ns] = vim.api.nvim__ns_get(ns).wins or {} end
     return #scopes[ns] == 0 or vim.list_contains(scopes[ns], state.win)

@@ -856,6 +856,7 @@ function ContentBuilder:add_native_heading(text, highlights, links, indent, spec
       col = #indent,
       text = line,
       runs = runs,
+      line_highlights = styles[index], -- containers append their backgrounds to this same list
       width = width,
       scale = spec.s,
       num = spec.n,

@@ -112,4 +112,34 @@ writes = {}
 size.paint(state)
 assert(table.concat(writes):find("38;2;171;205;239", 1, true), "inline color changes take effect immediately")
 size.detach(state)
+
+-- Containers add full-line highlights after the inline runs have been split.
+vim.api.nvim_set_hl(0, "MdRenderAlertNoteBg", { bg = 0x225577 })
+vim.api.nvim_set_hl(0, "MdRenderDetailsBg", { bg = 0x345678 })
+vim.api.nvim_set_hl(0, "MdRenderLinkAnchor", { fg = 0x778899 })
+local nested = preview.build_content({
+  "> [!NOTE]",
+  "> # A [link](#a)",
+  "",
+  "<details open>",
+  "<summary>More</summary>",
+  "",
+  "> [!NOTE]",
+  "> # B [link](#b)",
+  "",
+  "</details>",
+}, { max_width = 80, indent = "  " })
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, nested.lines)
+state = size.attach(vim.api.nvim_get_current_win(), nested)
+size.paint(state)
+assert(#state.drawn == 2, "callout headings stay enlarged inside and outside details")
+for index, bg in ipairs { "48;2;34;85;119", "48;2;52;86;120" } do
+  local drawn = state.drawn[index]
+  assert(drawn.sgr:find(bg, 1, true), "the outermost container supplies the heading background")
+  for _, style in ipairs(drawn.styles) do
+    assert(style:find(bg, 1, true), "each inline run carries the same container background")
+  end
+  assert(drawn.styles[#drawn.styles]:find("38;2;119;136;153", 1, true), "the link keeps its foreground")
+end
+size.detach(state)
 print "Native rich headings: six levels, measured wrap, README, source bytes, styles and links OK"

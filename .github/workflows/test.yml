@@ -139,7 +139,7 @@ jobs:
             git init "$MD_RENDER_SNACKS_PATH"
             git -C "$MD_RENDER_SNACKS_PATH" remote add origin https://github.com/folke/snacks.nvim.git
             # renovate: datasource=git-refs depName=folke/snacks.nvim branch=main
-            revision=882c996cf28183f4d63640de0b4c02ec886d01f2
+            revision=c3c86b1f7bd0b5da81f04d6a36b137ae50f2f44e
             if [ "$OBSERVATION" = true ]; then revision=HEAD; fi
             git -C "$MD_RENDER_SNACKS_PATH" fetch --depth=1 origin "$revision"
             git -C "$MD_RENDER_SNACKS_PATH" checkout --detach FETCH_HEAD
@@ -324,7 +324,7 @@ jobs:
             git init "$MD_RENDER_SNACKS_PATH"
             git -C "$MD_RENDER_SNACKS_PATH" remote add origin https://github.com/folke/snacks.nvim.git
             # renovate: datasource=git-refs depName=folke/snacks.nvim branch=main
-            revision=882c996cf28183f4d63640de0b4c02ec886d01f2
+            revision=c3c86b1f7bd0b5da81f04d6a36b137ae50f2f44e
             git -C "$MD_RENDER_SNACKS_PATH" fetch --depth=1 origin "$revision"
             git -C "$MD_RENDER_SNACKS_PATH" checkout --detach FETCH_HEAD
             git -C "$MD_RENDER_SNACKS_PATH" rev-parse HEAD

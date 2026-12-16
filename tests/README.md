@@ -167,7 +167,7 @@ In public repositories, [GitHub disables scheduled workflows after 60 days witho
 | [Lint](../.github/workflows/lint.yml) | Formatting and Lua lint | — |
 | [Tests](../.github/workflows/test.yml) | Fixed minimum/reference Neovim on Ubuntu/macOS; released Fedora image and picker integrations | Minimum/stable/nightly Neovim, latest Snacks and Rawhide |
 | [Terminal](../.github/workflows/terminal.yml) | Fixed minimum/reference Kitty and Neovim; native on/all and image headings through tmux | Broader Kitty/Neovim combinations; tmux 3.4 plain fallback on minimum Kitty/Neovim and latest Kitty/nightly Neovim |
-| [Media](../.github/workflows/media.yml) | Ubuntu's FFmpeg package, fixed FFmpeg 9.0 and locked Mermaid | Baseline FFmpeg checks plus master; locked/latest Mermaid |
+| [Media](../.github/workflows/media.yml) | Ubuntu's FFmpeg package, fixed FFmpeg 9.1 and locked Mermaid | Baseline FFmpeg checks plus master; locked/latest Mermaid |
 
 Released Fedora follows `registry.fedoraproject.org/fedora:latest` and updated official RPMs. Rawhide follows official RPMs with a fixed Snacks checkout to isolate RPM changes. Its `all` passthrough check verifies Snacks image placeholders alongside native headings and saves screenshots for inspection; it does not check Snacks image pixels.
 
@@ -204,7 +204,7 @@ Weekly observations check compatibility with the selected upstream tools. Propos
 | Kitty reference | The installer version/digest and terminal matrix share one PR. |
 | Snacks | Both fixed integration checkouts move together, with ordinary proposals limited to the first day of the month; the weekly `HEAD` observation is unchanged. |
 | Telescope and Plenary | The required picker check tracks Telescope release tags and a fixed Plenary `master` commit. |
-| FFmpeg 9.0 archive | The URL and SHA256 move together to the last available build of a completed UTC month, retaining the 9.0 series and linux64 GPL variant. |
+| FFmpeg 9.1 archive | The URL and SHA256 move together to the last available build of a completed UTC month, retaining the 9.1 series and linux64 GPL variant. |
 
 The custom archive datasources read GitHub release metadata and use the upstream asset SHA256; they do not run extra update scripts or require a self-hosted Renovate service. The custom datasource API is experimental, so validate configuration changes with the installed Renovate engine and inspect the hosted onboarding preview or Dependency Dashboard for lookup warnings. FFmpeg's retained monthly snapshots still have finite upstream availability.
 

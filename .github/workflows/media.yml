@@ -94,15 +94,15 @@ jobs:
             } 2>&1 | tee "$RUNNER_TEMP/md-render-media-results/$tool-distro-version.txt"
           done
           "$nvim_bin" --headless -u NONE --noplugin -l tests/media_test.lua 2>&1 | tee "$RUNNER_TEMP/md-render-media-results/ffmpeg-distro-test.log"
-      - name: Install FFmpeg 9.0
+      - name: Install FFmpeg 9.1
         id: install_9
         if: ${{ !cancelled() && steps.nvim.outcome == 'success' && steps.media_tools.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 6
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/ci/install-ffmpeg.sh 9.0 "$SUITE"
-      - name: Test FFmpeg 9.0 from cold conversion cache
+        run: bash .github/ci/install-ffmpeg.sh 9.1 "$SUITE"
+      - name: Test FFmpeg 9.1 from cold conversion cache
         id: test_9
         if: ${{ !cancelled() && steps.install_9.outcome == 'success' }}
         continue-on-error: true
@@ -111,7 +111,7 @@ jobs:
           MD_RENDER_REQUIRE_MEDIA_TOOLS: "1"
         run: |
           set -o pipefail
-          PATH="$RUNNER_TEMP/md-render-ffmpeg/9.0/bin:$PATH" nvim --headless -u NONE --noplugin -l tests/media_test.lua 2>&1 | tee "$RUNNER_TEMP/md-render-media-results/ffmpeg-9.0-test.log"
+          PATH="$RUNNER_TEMP/md-render-ffmpeg/9.1/bin:$PATH" nvim --headless -u NONE --noplugin -l tests/media_test.lua 2>&1 | tee "$RUNNER_TEMP/md-render-media-results/ffmpeg-9.1-test.log"
       - name: Install FFmpeg master
         id: install_master
         if: ${{ !cancelled() && env.SUITE == 'observation' && steps.nvim.outcome == 'success' && steps.media_tools.outcome == 'success' }}

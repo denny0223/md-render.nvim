@@ -57,7 +57,7 @@ try {
     'folke/snacks.nvim': ['.github/workflows/test.yml', '.github/workflows/test.yml'],
     'nvim-telescope/telescope.nvim': ['.github/workflows/test.yml'],
     'nvim-lua/plenary.nvim': ['.github/workflows/test.yml'],
-    'FFmpeg-Builds/FFmpeg-Builds 9.0 linux64-gpl': ['.github/ci/ffmpeg-archives.tsv'],
+    'FFmpeg-Builds/FFmpeg-Builds 9.1 linux64-gpl': ['.github/ci/ffmpeg-archives.tsv'],
   };
   for (const [name, expected] of Object.entries(expectedFiles)) {
     assert.deepEqual(depsFor(name).map(dep => dep.packageFile).sort(), expected.sort(), `${name}: all callers extracted`);
@@ -131,7 +131,7 @@ try {
     assert.deepEqual(await releases(kitty, [release(`v${kittyVersion}`, [incomplete])]), [], 'Kitty requires a valid digest');
   }
 
-  const ffmpeg = depsFor('FFmpeg-Builds/FFmpeg-Builds 9.0 linux64-gpl')[0];
+  const ffmpeg = depsFor('FFmpeg-Builds/FFmpeg-Builds 9.1 linux64-gpl')[0];
   const now = new Date();
   const month = offset => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1)).toISOString().slice(0, 7);
   const ffmpegRelease = (tag, archive) => {
@@ -139,7 +139,7 @@ try {
     archive.browser_download_url = `${url}/download/${tag}/${archive.name}`;
     return { ...release(tag, [archive]), html_url: `${url}/tag/${tag}` };
   };
-  const build = (stamp, series = '9.0') => ffmpegRelease(`autobuild-${stamp}-13-00`,
+  const build = (stamp, series = '9.1') => ffmpegRelease(`autobuild-${stamp}-13-00`,
     asset(`ffmpeg-n${series}.1-1-gabcdef-linux64-gpl-${series}.tar.xz`));
   const previous = build(`${month(-1)}-25`);
   const older = build(`${month(-2)}-25`);
@@ -147,7 +147,7 @@ try {
   assert.deepEqual(result.map(item => item.version).sort(), [previous, older].map(item => item.assets[0].browser_download_url).sort(),
     'Only the last build of each completed UTC month is offered');
   assert(result.every(item => item.newDigest === 'a'.repeat(64)));
-  assert.deepEqual(await releases(ffmpeg, [build(`${month(-1)}-25`, '10.0')]), [], 'FFmpeg series stays at 9.0');
+  assert.deepEqual(await releases(ffmpeg, [build(`${month(-1)}-25`, '10.0')]), [], 'FFmpeg series stays at 9.1');
   const missingDigest = structuredClone(previous);
   delete missingDigest.assets[0].digest;
   assert.deepEqual(await releases(ffmpeg, [missingDigest]), [], 'FFmpeg requires a digest');

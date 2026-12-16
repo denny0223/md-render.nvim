@@ -4,7 +4,7 @@ set -euo pipefail
 series=${1:?FFmpeg series required}
 suite=${2:?baseline or observation required}
 case "$series:$suite" in
-  9.0:baseline|9.0:observation) floating=false ;;
+  9.1:baseline|9.1:observation) floating=false ;;
   master:observation) floating=true ;;
   *) echo "Unsupported FFmpeg input: $series:$suite" >&2; exit 1 ;;
 esac

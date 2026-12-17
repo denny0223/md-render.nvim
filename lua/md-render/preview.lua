@@ -916,6 +916,8 @@ end
 function Session:bind_window(win, layout)
   self:cleanup_images()
   self.win = win
+  -- A command invoked from a non-nested autocmd skips BufWinEnter.
+  self:watch_source()
   if layout then
     local explicit = layout.max_width ~= nil
     self.dirty = self.dirty
@@ -1400,61 +1402,101 @@ end
 --- Delay between a change to the source and the rebuild it causes, so a burst
 --- of edits (a paste, a formatter, a reload) costs one rebuild.
 local LIVE_UPDATE_DEBOUNCE_MS = 150
+local WATCH_RECHECK_MS = 1000
+local close_navigation_window
 
 --- Ask Neovim to re-read a clean source while a float or tab is open.
 --- TextChanged misses background edits; the shared buffer attachment above
 --- picks up those edits and the reload resulting from :checktime.
-local function watch_source_file(bufnr)
+function Session:watch_source()
+  if self._stop_watch or not self.cache or self.cache == _toggle_sessions or self.pager then return end
+  local bufnr = self.source_bufnr
   local handle, timer
 
   local function stop()
     close_timer(timer)
-    timer = nil
     if handle then handle:close() end
-    handle = nil
+    self._stop_watch = nil
   end
 
+  -- An unnamed preview also needs the visibility check if WinClosed is suppressed.
+  self._stop_watch = stop
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  if vim.bo[bufnr].buftype ~= "" then return end
+  timer = vim.uv.new_timer()
+  if not timer then return end
+
   local function check()
-    if not vim.api.nvim_buf_is_loaded(bufnr) or vim.bo[bufnr].modified then return end
+    if vim.bo[bufnr].modified then return end
     -- 'autoread' is global-local: an unset local value inherits the global one.
     local autoread = vim.api.nvim_get_option_value("autoread", { buf = bufnr })
     if type(autoread) ~= "boolean" then autoread = vim.go.autoread end
     if autoread then pcall(vim.cmd.checktime, bufnr) end
   end
 
-  local function start()
-    stop()
-    if not vim.api.nvim_buf_is_valid(bufnr) then return end
-    local path = vim.api.nvim_buf_get_name(bufnr)
-    if path == "" or vim.bo[bufnr].buftype ~= "" or not vim.uv.fs_stat(path) then return end
+  local deadline = 0 -- Check on entry, including after a native jump.
+  local probe, watched
+  local tick
+  local function arm()
     local watch = vim.uv.new_fs_event()
     if not watch then return end
     handle = watch
-    local ok = watch:start(path, {}, function(err)
-      if err or handle ~= watch then return end
-      timer = timer or vim.uv.new_timer()
-      if not timer then return end
-      timer:start(
-        LIVE_UPDATE_DEBOUNCE_MS,
-        0,
-        vim.schedule_wrap(function()
-          if handle ~= watch then return end
-          -- Atomic saves replace the watched inode. Re-arm before reading.
-          start()
-          check()
-        end)
-      )
-    end)
-    if not ok then stop() end
+    local function changed(err, _, events)
+      if handle ~= watch or timer:is_closing() then return end
+      if err or events.rename then
+        watch:close()
+        handle = nil
+      end
+      -- Move the read deadline, but let the timer check visibility during a burst.
+      if not deadline then timer:start(LIVE_UPDATE_DEBOUNCE_MS, WATCH_RECHECK_MS, tick) end
+      deadline = vim.uv.now() + LIVE_UPDATE_DEBOUNCE_MS
+    end
+    if not watch:start(path, {}, changed) then
+      watch:close()
+      handle = nil
+    end
   end
 
-  start()
-  return stop
-end
+  local function refresh()
+    -- A file watch follows the target inode, so replacing a symlink can be silent.
+    local current = vim.uv.fs_lstat(path)
+    probe = current and current.type == "link"
+    if probe then current = vim.uv.fs_stat(path) end
+    local same = current and watched and current.dev == watched.dev and current.ino == watched.ino
+    if not same and handle then
+      handle:close()
+      handle = nil
+    end
+    local changed = current
+      and (not same or current.size ~= watched.size or not vim.deep_equal(current.mtime, watched.mtime))
+    watched = current
+    if current and not handle then
+      arm()
+      -- kqueue can miss writes until the first poll after each attachment.
+      probe = true
+    end
+    return changed
+  end
 
-local function set_source_watch(session, enabled)
-  if session._stop_watch then session._stop_watch() end
-  session._stop_watch = enabled and watch_source_file(session.source_bufnr) or nil
+  tick = vim.schedule_wrap(function()
+    if self._stop_watch ~= stop then return end
+    -- Closing from an autocmd can suppress both BufHidden and WinClosed.
+    if self.win and not vim.api.nvim_win_is_valid(self.win) then close_navigation_window(self.win) end
+    if not self:is_visible() or not vim.api.nvim_buf_is_valid(bufnr) then return stop() end
+    if path == "" or (not deadline and handle and not probe) then return end
+    local remaining = deadline and deadline - vim.uv.now()
+    if remaining and remaining > 0 then return timer:start(remaining, WATCH_RECHECK_MS, tick) end
+    local changed = refresh()
+    if watched and (deadline or changed) then
+      deadline = nil
+      if vim.api.nvim_buf_is_loaded(bufnr) then check() end
+    end
+  end)
+
+  -- Reuse the debounce timer to retire hidden watches and retry missing paths.
+  -- Ordinary files need no periodic stat.
+  if path ~= "" and (not self.win or vim.api.nvim_win_is_valid(self.win)) then refresh() end
+  timer:start(LIVE_UPDATE_DEBOUNCE_MS, WATCH_RECHECK_MS, tick)
 end
 
 --- Schedule a debounced live rebuild of the render buffer.
@@ -1534,7 +1576,8 @@ local function install_live_update(source_bufnr)
         if current.source_bufnr == source_bufnr and current.cache then
           -- The first write creates the file; :file and :saveas change its path.
           if current._stop_watch and (ev.event == "BufWritePost" or ev.event == "BufFilePost") then
-            set_source_watch(current, true)
+            current._stop_watch()
+            current:watch_source()
           end
           schedule_live_rebuild(current, inserting)
         end
@@ -2403,8 +2446,11 @@ local function install_render_buf_guards(session)
       group = augroup,
       buffer = session.buf,
       callback = function(ev)
-        if session.pager then return end
-        set_source_watch(session, ev.event == "BufWinEnter")
+        if ev.event == "BufWinEnter" then
+          session:watch_source()
+        elseif session._stop_watch then
+          session._stop_watch()
+        end
       end,
     })
   end
@@ -2510,7 +2556,7 @@ end
 --- Release one rendered document; source watchers may still serve other previews.
 function Session:dispose()
   -- A source wipe can suppress nested render-buffer events.
-  set_source_watch(self, false)
+  if self._stop_watch then self._stop_watch() end
   pending_inserts[self] = nil
   close_timer(self._debounce_timer)
   close_timer(self._sync_unlock_timer)
@@ -3472,51 +3518,60 @@ vim.api.nvim_create_autocmd("BufWipeout", {
   end,
 })
 
+close_navigation_window = function(win)
+  local context = navigation_windows[win]
+  if context and context.session then
+    if context.close_handle then
+      if vim.api.nvim_win_is_valid(win) then
+        context.session:sync_source_cursor(win)
+      elseif context.close_handle.win == win then
+        context.close_handle:detach()
+      end
+    end
+    detach_session(context.session, win)
+  end
+  navigation_windows[win] = nil
+  pending_views[win] = nil
+  for _, session in pairs(MdPreview._sessions) do
+    if session.views then session.views[win] = nil end
+    if session.jump_views then session.jump_views[win] = nil end
+  end
+  -- Wait until the close and any gf handoff have finished recording native jumps.
+  vim.schedule(function()
+    local referenced = {}
+    for _, remaining in ipairs(vim.api.nvim_list_wins()) do
+      local buf = vim.api.nvim_win_get_buf(remaining)
+      referenced[buf] = true
+      local state = get_win_state(remaining)
+      if state and state.mode == "source" and state.source_buf == buf then referenced[state.render_buf] = true end
+      local tab = vim.fn.win_id2tabwin(remaining)[1]
+      for _, jump in ipairs(vim.fn.getjumplist(remaining, tab)[1]) do
+        referenced[jump.bufnr] = true
+      end
+      for _, tag in ipairs(vim.fn.gettagstack(remaining).items) do
+        referenced[tag.bufnr] = true
+        referenced[tag.from[1]] = true
+      end
+    end
+    local caches = {}
+    for buf, session in pairs(MdPreview._sessions) do
+      local cache = session.cache
+      if cache and cache ~= _toggle_sessions then caches[cache] = caches[cache] or referenced[buf] or false end
+    end
+    for cache, retained in pairs(caches) do
+      if not retained then
+        for _, session in pairs(cache) do
+          session:dispose()
+        end
+      end
+    end
+  end)
+end
+
 vim.api.nvim_create_autocmd("WinClosed", {
   group = navigation_group,
   callback = function(ev)
-    local win = tonumber(ev.match)
-    local context = navigation_windows[win]
-    if context and context.session then
-      if context.close_handle then context.session:sync_source_cursor(win) end
-      detach_session(context.session, win)
-    end
-    navigation_windows[win] = nil
-    pending_views[win] = nil
-    for _, session in pairs(MdPreview._sessions) do
-      if session.views then session.views[win] = nil end
-      if session.jump_views then session.jump_views[win] = nil end
-    end
-    -- Wait until the close and any gf handoff have finished recording native jumps.
-    vim.schedule(function()
-      local referenced = {}
-      for _, remaining in ipairs(vim.api.nvim_list_wins()) do
-        local buf = vim.api.nvim_win_get_buf(remaining)
-        referenced[buf] = true
-        local state = get_win_state(remaining)
-        if state and state.mode == "source" and state.source_buf == buf then referenced[state.render_buf] = true end
-        local tab = vim.fn.win_id2tabwin(remaining)[1]
-        for _, jump in ipairs(vim.fn.getjumplist(remaining, tab)[1]) do
-          referenced[jump.bufnr] = true
-        end
-        for _, tag in ipairs(vim.fn.gettagstack(remaining).items) do
-          referenced[tag.bufnr] = true
-          referenced[tag.from[1]] = true
-        end
-      end
-      local caches = {}
-      for buf, session in pairs(MdPreview._sessions) do
-        local cache = session.cache
-        if cache and cache ~= _toggle_sessions then caches[cache] = caches[cache] or referenced[buf] or false end
-      end
-      for cache, retained in pairs(caches) do
-        if not retained then
-          for _, session in pairs(cache) do
-            session:dispose()
-          end
-        end
-      end
-    end)
+    close_navigation_window(tonumber(ev.match))
   end,
 })
 

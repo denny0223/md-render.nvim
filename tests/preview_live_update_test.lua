@@ -110,13 +110,107 @@ for kind, open in pairs(openers) do
     close_preview()
     pcall(vim.api.nvim_buf_delete, src, { force = true })
   end)
+
+  test(kind .. ": opening from a non-nested autocmd still follows the source", function()
+    local src, path = open_md_file(kind .. "-autocmd", { "# Before" })
+    vim.api.nvim_create_autocmd("FileType", {
+      buffer = src,
+      once = true,
+      callback = function()
+        open()
+      end,
+    })
+    vim.cmd "setfiletype markdown"
+    assert_true(vim.b.md_render, kind .. ": FileType should open a preview")
+    write_outside(path, { "# Disk edit" })
+    assert_true(wait_for_render "Disk edit", kind .. ": FileType preview should follow disk writes")
+    vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Plugin edit" })
+    assert_true(wait_for_render "Plugin edit", kind .. ": FileType preview should follow background edits")
+    close_preview()
+    vim.api.nvim_buf_delete(src, { force = true })
+  end)
+
+  test(kind .. ": closing from a non-nested autocmd stops the watch", function()
+    local src, path = open_md_file(kind .. "-close", { "# Before" })
+    local timers, watches = open_handles "timer", open_handles "fs_event"
+    open()
+    local render = vim.api.nvim_get_current_buf()
+    vim.wait(300) -- Let the initial file check finish before suppressing BufHidden.
+    vim.api.nvim_create_autocmd("CursorMoved", {
+      buffer = render,
+      once = true,
+      callback = function()
+        vim.api.nvim_win_close(0, true)
+      end,
+    })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = render })
+    assert_true(#vim.fn.win_findbuf(render) == 0, kind .. ": preview closed")
+    local released = vim.wait(2000, function()
+      return open_handles "fs_event" == watches and not vim.api.nvim_buf_is_valid(render)
+    end)
+    assert_true(
+      released and open_handles "timer" <= timers,
+      kind .. ": a suppressed BufHidden must still release idle handles"
+    )
+    write_outside(path, { "# After close" })
+    vim.wait(600)
+    assert_true(
+      vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "# Before",
+      kind .. ": closed preview reloaded source"
+    )
+    vim.api.nvim_buf_delete(src, { force = true })
+  end)
+
+  test(kind .. ": closing an unnamed preview before its first write", function()
+    vim.cmd.enew()
+    local src = vim.api.nvim_get_current_buf()
+    vim.bo[src].filetype = "markdown"
+    local timers, watches = open_handles "timer", open_handles "fs_event"
+    open()
+    local render = vim.api.nvim_get_current_buf()
+    vim.cmd "noautocmd close"
+    assert_true(
+      vim.wait(2000, function()
+        return not vim.api.nvim_buf_is_valid(render)
+      end),
+      kind .. ": an unnamed preview must be released without a file event"
+    )
+    vim.cmd.write(tmpdir .. "/" .. kind .. "-after-close.md")
+    assert_true(open_handles "fs_event" == watches, kind .. ": a later first write must not revive a closed preview")
+    assert_true(open_handles "timer" <= timers, kind .. ": the closed unnamed preview left a timer")
+    vim.api.nvim_buf_delete(src, { force = true })
+  end)
 end
+
+test("tab: a continuous writer cannot postpone cleanup after a suppressed close", function()
+  local src, path = open_md_file("busy", { "# Before" })
+  local watches = open_handles "fs_event"
+  preview.show_tab()
+  local render = vim.api.nvim_get_current_buf()
+  vim.cmd "noautocmd close"
+  -- Writing inside a vim.wait predicate can trigger the predicate again immediately.
+  for _ = 1, 60 do
+    if not vim.api.nvim_buf_is_valid(render) then break end
+    write_outside(path, { "# Busy" })
+    vim.wait(30)
+  end
+  assert_true(
+    not vim.api.nvim_buf_is_valid(render) and open_handles "fs_event" == watches,
+    "a busy file must not keep the closed preview alive"
+  )
+  assert_true(
+    vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "# Before",
+    "the closed preview should ignore the writer"
+  )
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
 
 test("tab: follows the first write, saveas and atomic replacements", function()
   local path, moved = tmpdir .. "/new.md", tmpdir .. "/moved.md"
   vim.cmd.edit(path)
   local src = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# First" })
+  local timers = open_handles "timer"
   preview.show_tab()
   vim.cmd.write()
   write_outside(path, { "# Created" })
@@ -127,11 +221,74 @@ test("tab: follows the first write, saveas and atomic replacements", function()
   end)
   write_outside(moved, { "# Replaced" }, true)
   assert_true(wait_for_render "Replaced", "saveas should move the watch to the new path")
+  -- The idle visibility check shares the debounce timer.
+  vim.wait(300)
+  assert_true(open_handles "timer" <= timers + 1, "only one watch timer should remain after saveas")
   write_outside(moved, { "# Next edit" })
   assert_true(wait_for_render "Next edit", "a replacement should not lose the next write")
 
   close_preview()
+  assert_true(open_handles "timer" <= timers, "closing the tab should release the watch timer")
   vim.api.nvim_buf_delete(src, { force = true })
+end)
+
+test("tab: a temporarily missing path resumes updates after recreation", function()
+  local src, path = open_md_file("recreate", { "# Original" })
+  preview.show_tab()
+  vim.wait(300)
+  assert(vim.uv.fs_unlink(path))
+  vim.wait(450)
+  assert_true(not vim.fn.execute("messages"):find("E211:", 1, true), "a missing file should not trigger :checktime")
+  write_outside(path, { "# Recreated" })
+  assert_true(wait_for_render "Recreated", "the preview should recover when the source reappears")
+  write_outside(path, { "# Changed again" })
+  assert_true(wait_for_render "Changed again", "a recreated file should stay watched")
+  close_preview()
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
+
+test("float: follows a symlink target and replacement of the link itself", function()
+  if vim.fn.has "win32" == 1 then return end -- Creating symlinks may require elevated privileges.
+  local path, target = tmpdir .. "/link.md", tmpdir .. "/target.md"
+  write_outside(target, { "# Original" })
+  assert(vim.uv.fs_symlink(target, path))
+  vim.cmd.edit(path)
+  local src = vim.api.nvim_get_current_buf()
+  preview.show()
+  write_outside(target, { "# Target edit" })
+  assert_true(wait_for_render "Target edit", "edits to the target should reach the preview")
+  vim.wait(300)
+  write_outside(path, { "# Replaced link" }, true)
+  assert_true(wait_for_render "Replaced link", "replacing the symlink should switch to the new file")
+  write_outside(path, { "# New file edit" })
+  assert_true(wait_for_render "New file edit", "the new file should stay watched")
+  close_preview()
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
+
+test("tab: returning to a cached document picks up a write made while hidden", function()
+  local src, path = open_md_file("origin", { "[link](next.md)" })
+  write_outside(tmpdir .. "/next.md", { "# Next" })
+  local watches = open_handles "fs_event"
+  preview.show_tab()
+  local render = vim.api.nvim_get_current_buf()
+  local session = preview._sessions[render]
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(render, session.ns, 0, -1, { details = true })) do
+    if mark[4].url == "next.md" then vim.api.nvim_win_set_cursor(0, { mark[2] + 1, mark[3] }) end
+  end
+  vim.api.nvim_feedkeys("gf", "xt", false)
+  assert(render_text():find("Next", 1, true), "gf should open the linked document")
+  local next_src = preview._sessions[vim.api.nvim_get_current_buf()].source_bufnr
+  write_outside(path, { "# Edited while hidden" })
+  vim.wait(500)
+  assert_true(open_handles "fs_event" == watches + 1, "only the displayed file should be watched")
+  assert_true(vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "[link](next.md)", "hidden source reloaded")
+  vim.api.nvim_feedkeys(vim.keycode "<C-o>", "xt", false)
+  assert_true(vim.api.nvim_get_current_buf() == render, "Ctrl-O should return to the cached document")
+  assert_true(wait_for_render "Edited while hidden", "returning should pick up the missed write")
+  close_preview()
+  vim.api.nvim_buf_delete(src, { force = true })
+  vim.api.nvim_buf_delete(next_src, { force = true })
 end)
 
 test("tab: assigning the first filename keeps the preview alive", function()
@@ -186,13 +343,28 @@ test("source wipe releases the watch even when nested autocmds are suppressed", 
   assert_true(open_handles "fs_event" == watches, "source wipe should close the watch")
 end)
 
+local function count_prompts(src)
+  local prompts = 0
+  vim.api.nvim_create_autocmd("FileChangedShell", {
+    buffer = src,
+    callback = function()
+      prompts = prompts + 1
+    end,
+  })
+  return function()
+    return prompts
+  end
+end
+
 test("tab: respects local noautoread", function()
   local src, path = open_md_file("noautoread", { "# Before" })
   vim.bo[src].autoread = false
+  local prompts = count_prompts(src)
   preview.show_tab()
   write_outside(path, { "# External" })
   vim.wait(600)
   assert_true(vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "# Before", "noautoread should keep the source")
+  assert_true(prompts() == 0, "noautoread should not trigger a file change prompt")
   close_preview()
   vim.api.nvim_buf_delete(src, { force = true })
 end)
@@ -200,6 +372,7 @@ end)
 test("float: leaves a source with unsaved changes alone", function()
   local src, path = open_md_file("float-modified", { "# Before" })
   vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Unsaved" })
+  local prompts = count_prompts(src)
   preview.show()
 
   write_outside(path, { "# Rewritten" })
@@ -208,6 +381,7 @@ test("float: leaves a source with unsaved changes alone", function()
     vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "# Unsaved",
     "unsaved changes in the source should not be replaced"
   )
+  assert_true(prompts() == 0, "an unsaved source should not trigger a file change prompt")
 
   close_preview()
   pcall(vim.api.nvim_buf_delete, src, { force = true })

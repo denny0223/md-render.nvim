@@ -452,6 +452,7 @@ test("live rebuild preserves render window topline", function()
   local lines = {}
   for i = 1, 100 do
     table.insert(lines, "line " .. i)
+    table.insert(lines, "") -- Keep separate paragraphs so the view can scroll.
   end
   local source = setup_md_buffer(lines)
   local source_win = vim.api.nvim_get_current_win()
@@ -466,6 +467,8 @@ test("live rebuild preserves render window topline", function()
   local before = vim.api.nvim_win_call(render_win, function()
     return vim.fn.winsaveview()
   end)
+  local tolerance = 5
+  assert_true(before.topline - 1 > tolerance, "a reset to the first line must exceed the scroll tolerance")
 
   -- Edit source from a separate window (prepend a line)
   vim.cmd "vsplit"
@@ -474,16 +477,16 @@ test("live rebuild preserves render window topline", function()
   vim.api.nvim_buf_set_lines(source, 0, 0, false, { "prepended" })
   local session = preview._toggle_sessions[source]
   preview._schedule_live_rebuild(session)
-  -- The timer clears itself just before it rebuilds, in the same callback.
-  vim.wait(WAIT_MS, function()
-    return session._debounce_timer == nil
+  local updated = vim.wait(WAIT_MS, function()
+    return vim.api.nvim_buf_get_lines(session.buf, 0, 1, false)[1]:find("prepended", 1, true) ~= nil
   end)
+  assert_true(updated, "render should show the prepended text before checking topline")
 
   local after = vim.api.nvim_win_call(render_win, function()
     return vim.fn.winsaveview()
   end)
   assert_true(
-    math.abs(after.topline - before.topline) <= 5,
+    math.abs(after.topline - before.topline) <= tolerance,
     "topline should be ~preserved (was " .. before.topline .. ", now " .. after.topline .. ")"
   )
 

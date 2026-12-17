@@ -1612,9 +1612,10 @@ b:md_render ~
   *Bold*                太字（フォールバック; `bold = true` ）
   *Italic*              斜体（フォールバック; `italic = true` ）
   *MdRenderInlineCode*  インラインコード（ `` `code` `` および `<code>` ）。
-                        fg は `String` を継承し、bg は控えめなニュートラル色
-                        （Comment fg と Normal bg のブレンド）でコードと
-                        見出しを視覚的に区別する。
+                        文字色は `String` を継承する。既定の背景色は
+                        `NormalFloat` に `Comment` の文字色を 30% 混ぜる。
+                        コントラスト比が 3:1 未満で、`Normal` に 15%
+                        混ぜると 3:1 以上になる場合は後者を使う。
   *MdRenderHighlight*   Obsidian `==highlight==` マーカー
   *MdRenderTag*         Obsidian `#tag` （ `Label` にリンク）
   *MdRenderMath*        数式（ `Special` にリンク）

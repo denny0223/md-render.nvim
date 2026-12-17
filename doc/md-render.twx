@@ -1443,8 +1443,9 @@ b:md_render ~
   *Bold*                粗體文字（備用設定為 `bold = true`）。
   *Italic*              斜體文字（備用設定為 `italic = true`）。
   *MdRenderInlineCode*  行內程式碼（`` `code` `` 與 `<code>`）。
-                        前景色沿用 `String`；背景色將 Comment 前景色與
-                        Normal 背景色混合成淡中性色，使程式碼與標題易於區分。
+                        字色沿用 `String`，預設在 `NormalFloat` 底色混入
+                        30% 的 `Comment` 字色。若對比低於 3:1，且改用
+                        `Normal` 底色混入 15% 後能達到 3:1，才改用新底色。
   *MdRenderHighlight*   Obsidian `==highlight==` 標記。
   *MdRenderTag*         Obsidian `#tag` 語法（連結至 `Label`）。
   *MdRenderMath*        行內／區塊數學式（連結至 `Special`）。

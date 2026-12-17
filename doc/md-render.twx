@@ -1451,6 +1451,8 @@ b:md_render ~
   *MdRenderMath*        行內／區塊數學式（連結至 `Special`）。
   *MdRenderLink*        外部與本機檔案連結（沿用 `Underlined` 樣式；缺少的
                         RGB／cterm 字色取自 `DiagnosticInfo`）。
+  *MdRenderLinkUnderline*
+                        沿用標題或區塊配色時的連結底線。
   *MdRenderLinkAnchor*  錨點連結 `#heading`（連結至 `DiagnosticHint`）。
                                                         *MdRenderLinkObsidian*
                         Obsidian wikilink `[[...]]`（連結至 `Special`）。
@@ -1480,8 +1482,21 @@ IMPORTANT 和 EXAMPLE 各自依預設底色或 Bg 群組指定的 RGB 底色，�
 
 DETAILS 區塊 ~
 
-  *MdRenderDetailsBg*   `<details>` 區塊背景色。
-  *MdRenderDetailsBar*  `<details>` 區塊框線／指示符號。
+  *MdRenderDetailsBg*   `<details>` 區塊底色，也可以指定文字顏色。
+  *MdRenderDetailsBar*  框線，預設沿用所在位置的底色。
+
+提示和展開的 details 如何配色 ~
+
+框內的標題、正文和表格中，配色優先序由高到低為行內程式碼、標記、
+數學式、標籤、連結。連結內的數學式保留明確指定的配色，仍可點選跳轉。
+一般和放大字級的標題都會依序從最外層區塊和視窗補上缺少的顏色。
+
+若直接在區塊的 Bg 群組指定 RGB 字色和底色，或連到同時設定這兩種顏色的
+群組，沒有自帶底色的預設標題、連結、標籤、數學式和註腳編號會沿用區塊
+字色。若標題也有完整配色，標題內的文字優先沿用標題配色。若連結有
+完整配色，連結內的預設標籤和數學式就沿用連結配色。明確指定的
+MdRender* 群組配色優先。直接修改這些群組後，畫面重畫時就會套用
+新配色，重新開啟快取的預覽也一樣。
 
 圖片 ~
 

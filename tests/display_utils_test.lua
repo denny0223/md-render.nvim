@@ -137,6 +137,70 @@ test("plain heading links retain nested inline style order", function()
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("boxed paragraphs and tables keep marked links and URL-only footnotes", function()
+  local builder = require("md-render.content_builder").ContentBuilder.new()
+  builder:render_document({
+    "<details open>",
+    "<summary>More</summary>",
+    "",
+    "> [!NOTE]",
+    "> # Heading",
+    ">",
+    "> [==Body==](https://example.org) ==marked[^fn]== foot[^fn]",
+    ">",
+    "> A | B",
+    "> --- | ---",
+    "> Test | [==Table==](https://example.org)",
+    "",
+    "</details>",
+    "",
+    "[^fn]: Footnote",
+  }, { max_width = 80, text_scale = false })
+  local content = builder:result()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local ns = vim.api.nvim_create_namespace "boxed_links"
+  display_utils.apply_content_to_buffer(buf, ns, content)
+  local checked = 0
+  for row, text in ipairs(content.lines) do
+    local first, last = text:find "Body"
+    if not first then
+      first, last = text:find "Table"
+    end
+    if first then
+      local notes, urls, marks = {}, {}, {}
+      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+        local style = mark[4]
+        if style.hl_group == "MdRenderHighlight" then marks[text:sub(mark[3] + 1, style.end_col)] = style.priority end
+        if style.url == "https://example.org" then
+          assert_eq(mark[3], first - 1, "URL starts on the first byte of the marked word")
+          assert_eq(style.end_col, last, "URL stops at the end of the marked word")
+          urls[#urls + 1] = style
+        elseif style.url then
+          assert_eq(text:sub(mark[3] + 1, style.end_col), "¹", "footnote link covers its superscript")
+          assert_eq(
+            require("md-render.links").anchor_row(style.url, content),
+            content.footnote_anchors["footnote-def-fn"],
+            "footnote points to its definition"
+          )
+          notes[#notes + 1] = style
+        end
+      end
+      assert_eq(#urls, 1, "one URL covers the marked word")
+      local priority = assert(marks[text:sub(first, last)], "missing mark over the linked word")
+      assert_eq(urls[1].priority < priority, true, "URL color stays below the mark")
+      assert_eq(priority < vim.hl.priorities.user, true, "user highlights still win")
+      if text:find "Body" then
+        assert_eq(#notes, 2, "both footnotes remain links")
+        assert_eq(notes[1].priority < assert(marks["marked¹"]), true, "marked footnote keeps its mark color")
+        assert_eq(notes[2].hl_group, "MdRenderLinkAnchor", "ordinary footnote keeps its link color")
+      end
+      checked = checked + 1
+    end
+  end
+  assert_eq(checked, 2, "checked paragraph and table")
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 test("entity decoding preserves literal code and inline positions", function()
   local text, highlights, links =
     require("md-render.markdown").render "&amp; `&#10; &amp;` \\&#10; **bold** [link](https://example.com/?a=1&amp;b=2)"

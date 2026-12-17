@@ -102,10 +102,9 @@ function M.setup_heading_highlights()
     local ts_hl = vim.api.nvim_get_hl(0, { name = ts_name, link = false })
     if ts_hl.fg or ts_hl.bg then
       ts_hl.bold = true
-      ts_hl.default = true
-      vim.api.nvim_set_hl(0, hl_name, ts_hl)
+      M.display_utils.set_inline_default(hl_name, ts_hl)
     else
-      vim.api.nvim_set_hl(0, hl_name, { link = "Title", default = true })
+      M.display_utils.set_inline_default(hl_name, { link = "Title" })
     end
   end
 end
@@ -141,7 +140,7 @@ function M.setup_details_highlights()
   local fg = border_hl.fg or 0x888888
   local bg = blend_color(fg, normal_bg, 0.1)
   vim.api.nvim_set_hl(0, "MdRenderDetailsBg", { bg = bg, default = true })
-  vim.api.nvim_set_hl(0, "MdRenderDetailsBar", { fg = fg, bg = bg, default = true })
+  vim.api.nvim_set_hl(0, "MdRenderDetailsBar", { fg = fg, default = true })
 end
 
 --- Set up all highlight groups used by md-render
@@ -151,20 +150,17 @@ function M.setup_highlights()
   vim.api.nvim_set_hl(0, "Italic", { italic = true, default = true })
   -- Obsidian ==highlight== marker
   vim.api.nvim_set_hl(0, "MdRenderHighlight", { bg = "#3b3600", fg = "#ffec80", default = true })
-  -- Obsidian #tag
-  vim.api.nvim_set_hl(0, "MdRenderTag", { link = "Label", default = true })
-  -- Inline/block math
-  vim.api.nvim_set_hl(0, "MdRenderMath", { link = "Special", default = true })
+  local set_inline = M.display_utils.set_inline_default
+  set_inline("MdRenderTag", { link = "Label" })
+  set_inline("MdRenderMath", { link = "Special" })
   -- Keep the theme's link style, supplying only its missing foreground colors.
   local link_hl = vim.api.nvim_get_hl(0, { name = "Underlined", link = false })
   local fallback = vim.api.nvim_get_hl(0, { name = "DiagnosticInfo", link = false })
   link_hl.fg, link_hl.ctermfg = link_hl.fg or fallback.fg, link_hl.ctermfg or fallback.ctermfg
-  link_hl.default = true
-  vim.api.nvim_set_hl(0, "MdRenderLink", link_hl)
-  -- Internal anchor links (#heading)
-  vim.api.nvim_set_hl(0, "MdRenderLinkAnchor", { link = "DiagnosticHint", default = true })
-  -- Obsidian wikilinks ([[...]])
-  vim.api.nvim_set_hl(0, "MdRenderLinkObsidian", { link = "Special", default = true })
+  set_inline("MdRenderLink", link_hl)
+  vim.api.nvim_set_hl(0, "MdRenderLinkUnderline", { underline = true, default = true })
+  set_inline("MdRenderLinkAnchor", { link = "DiagnosticHint" })
+  set_inline("MdRenderLinkObsidian", { link = "Special" })
   -- MdRenderSplit shadow cursor (marks the unfocused side's matching line)
   vim.api.nvim_set_hl(0, "MdRenderShadowCursor", { link = "CursorLine", default = true })
   -- Preview float footer (status info drawn on the bottom border).

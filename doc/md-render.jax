@@ -1621,6 +1621,8 @@ b:md_render ~
   *MdRenderMath*        数式（ `Special` にリンク）
   *MdRenderLink*        外部リンクとローカルファイルへのリンク（ `Underlined`
                         を継承し、未指定の RGB/cterm 文字色は `DiagnosticInfo`）
+  *MdRenderLinkUnderline*
+                        見出しやブロックの配色を使うリンクの下線
   *MdRenderLinkAnchor*  アンカーリンク `#heading`
                         （ `DiagnosticHint` にリンク）
   *MdRenderLinkObsidian*
@@ -1653,8 +1655,23 @@ IMPORTANT と EXAMPLE には、既定の背景色または Bg グループで指
 
 Details ~
 
-  *MdRenderDetailsBg*   `<details>` セクションの背景色
-  *MdRenderDetailsBar*  `<details>` セクションのボーダー/インジケータ
+  *MdRenderDetailsBg*   `<details>` の背景色と任意の文字色
+  *MdRenderDetailsBar*  枠線。既定では背景色を指定しない
+
+アラートと展開した details の配色 ~
+
+枠内の見出し、本文、表では、インラインコード、マーカー、数式、タグ、
+リンクの順に配色が優先される。リンク内の数式は明示的に指定した配色を
+保ったままクリックできる。通常表示でも拡大表示でも、見出しで未指定の
+色は最も外側のブロック、次にウィンドウから継承する。
+
+ブロックの Bg グループに RGB の文字色と背景色を両方指定するか、両方を
+指定したグループにリンクすると、独自の背景色を持たない既定の見出し、
+リンク、タグ、数式、脚注番号はブロックの文字色を使う。見出しにも両方の
+色があれば、見出し内ではその配色を使う。リンクに両方の色があれば、
+リンク内の既定のタグと数式はリンクの配色を使う。明示的に設定した
+MdRender* の配色が優先される。これらのグループの変更は、キャッシュした
+プレビューでも再描画時に反映される。
 
 画像 ~
 

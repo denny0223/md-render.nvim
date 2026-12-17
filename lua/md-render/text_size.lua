@@ -529,16 +529,6 @@ local function combine_hl(lower, higher)
   return hl
 end
 
-local function container_style(p)
-  local style
-  for _, group in ipairs(p.line_highlights or {}) do
-    if group.hl_eol and group.end_col == -1 and group.col <= p.col then
-      style = combine_hl(style or {}, vim.api.nvim_get_hl(0, { name = group.hl, link = false }))
-    end
-  end
-  return style
-end
-
 --- Resolve a highlight group to an SGR prefix. OSC 66 text bypasses Neovim's
 --- own cell attributes, so fg/bg have to be re-stated explicitly — including
 --- the background, or the scaled block would show the terminal's default
@@ -550,11 +540,22 @@ end
 ---@return string?
 local function sgr_for(hl_name, normal_name, container, cursorline)
   local groups = type(hl_name) == "table" and hl_name or { hl_name }
-  local hl = {}
+  local colors = container and container.colors
+  local hl = container and colors[container.name].style or {}
+  local link, underline
   for _, name in ipairs(groups) do
-    hl = combine_hl(hl, vim.api.nvim_get_hl(0, { name = name, link = false }))
+    if container then
+      hl = combine_hl(hl, colors[name].style)
+      local parent, cue =
+        require("md-render.display_utils").inherited_style(colors, container.name, container.heading, name, link)
+      if parent then hl = combine_hl(hl, colors[parent].style) end
+      if colors[name].link and colors[name].paired then link = name end
+      underline = underline or cue
+    else
+      hl = combine_hl(hl, vim.api.nvim_get_hl(0, { name = name, link = false }))
+    end
   end
-  if container then hl = combine_hl(hl, container) end
+  if underline then hl = combine_hl(hl, colors[underline].style) end
   if cursorline then
     if cursorline_priority(cursorline) > 0 then
       hl = combine_hl(hl, cursorline)
@@ -823,6 +824,7 @@ local function visible_placements(state)
   if all then return {} end
   local display = require "md-render.display_utils"
   local overlays = display.floating_rects(win)
+  local colors = display.container_colors()
   local cursor
   if win == vim.api.nvim_get_current_win() and not state.gesture then
     local pos = vim.fn.getcurpos()
@@ -882,7 +884,11 @@ local function visible_placements(state)
             tick = vim.api.nvim_buf_get_changedtick(buf), -- a reload can move the mark without moving the cursor
           }
         end
-        local container = container_style(p)
+        local last = p.line_highlights and p.line_highlights[#p.line_highlights]
+        local container
+        if last and last.hl_eol and last.col <= p.col then
+          container = { colors = colors, heading = p.hl, name = last.hl }
+        end
         local sgr = sgr_for(p.hl, p.normal or "Normal", container, cursorline)
         local styles = {}
         for index, run in ipairs(p.runs) do

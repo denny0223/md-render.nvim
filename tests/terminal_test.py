@@ -402,24 +402,106 @@ def run_kitty(kitty, enabled, workdir, mode="float"):
                 check_heading(1, True, "after returning from the background tab")
                 check_layout("after returning from the background tab")
 
-        if mode == "pager":
+        if enabled and mode in ("float", "pager"):
             source = workdir / "pager-source.md"
             target = workdir / "pager-target.md"
             notes = workdir / "pager-notes.txt"
-            source.write_text("# Pager origin\n\n" + "\n\n".join(
+            source.write_text("# Pager origin\n\n"
+                              "> [!NOTE]\n> # ==NoteMark==NoteTitle ==See==[NoteLink](https://example.com/n)\n"
+                              ">\n> [$BodyMath$](https://example.com/m)\n\n"
+                              "<details open>\n<summary>More</summary>\n\n"
+                              "# ==DetailMark==[DetailLink](https://example.com/d)\n\n"
+                              "# `DetailCode`\n\n</details>\n\n" + "\n\n".join(
                 f"Origin paragraph {index}." for index in range(1, 71)
             ) + "\n\n[Target document](pager-target.md)\n")
             target.write_text("## Pager target\n\nTarget body.\n\n[Edit notes](pager-notes.txt)\n")
             notes.write_text("EDITOR CONTENT\n")
-            lua("(function() "
-                "local p = require('md-render.preview'); p.toggle(); "
-                f"vim.cmd.edit({json.dumps(str(source))}); "
-                "vim.bo.filetype = 'markdown'; vim.o.hidden = true; "
-                "vim.o.laststatus = 2; vim.o.showtabline = 2; vim.o.cmdheight = 1; "
-                "vim.o.ruler = true; vim.o.showcmd = true; vim.wo.number = true; "
-                "vim.wo.statusline = 'PAGER EDITOR STATUS'; vim.wo.winbar = 'PAGER EDITOR BAR'; "
-                "p.show_pager(); return true end)()")
+            if mode == "float":
+                # Scroll the source out of view so only the preview contains the samples.
+                lua("(function() vim.cmd.close(); "
+                    f"vim.cmd.edit({json.dumps(str(source))}); vim.bo.filetype='markdown'; "
+                    "vim.cmd('normal! Gzb'); require('md-render.preview').show(); "
+                    "vim.cmd('normal! gg'); vim.wo.cursorline=false; return true end)()")
+            else:
+                lua("(function() "
+                    "local p = require('md-render.preview'); p.toggle(); "
+                    f"vim.cmd.edit({json.dumps(str(source))}); "
+                    "vim.bo.filetype = 'markdown'; vim.o.hidden = true; "
+                    "vim.o.laststatus = 2; vim.o.showtabline = 2; vim.o.cmdheight = 1; "
+                    "vim.o.ruler = true; vim.o.showcmd = true; vim.wo.number = true; "
+                    "vim.wo.statusline = 'PAGER EDITOR STATUS'; vim.wo.winbar = 'PAGER EDITOR BAR'; "
+                    "p.show_pager(); vim.wo.cursorline = false; return true end)()")
 
+            # Each sample follows a change of both colors. Check the last SGR
+            # before each word, so a matching color on the border cannot pass.
+            def check_colors(samples, scaled):
+                time.sleep(0.5)
+                rows = screen(ansi=True).splitlines()
+                for word, fg, bg in samples:
+                    line = next((line for line in rows if word in line), b"")
+                    assert line, (mode, word, scaled)
+                    assert any(word in text for _, text in OSC66.findall(line)) == scaled, line
+                    sgr = re.findall(rb"\x1b\[([0-9;]*)m", line.split(word, 1)[0].replace(b":", b";"))
+                    assert sgr and fg in sgr[-1] and bg in sgr[-1], line
+
+            for theme, samples in (
+                ("set background=light | colorscheme default", (
+                    (b"NoteMark", b"38;2;255;236;128", b"48;2;59;54;0"),
+                    (b"DetailMark", b"38;2;255;236;128", b"48;2;59;54;0"))),
+                ("colorscheme zaibatsu", (
+                    (b"NoteTitle", b"38;2;255;255;255", b"48;2;30;22;55"),
+                    (b"NoteLink", b"38;2;173;216;230", b"48;2;30;22;55"),
+                    (b"DetailLink", b"38;2;173;216;230", b"48;2;30;18;58"))),
+                ("colorscheme evening", (
+                    (b"DetailCode", b"38;2;255;160;160", b"48;2;63;67;82"),)),
+            ):
+                lua(f"vim.cmd('{theme}')")
+                for size in ("off", "native"):
+                    lua(f"vim.cmd('silent MdRender textsize {size}')")
+                    check_colors(samples, size == "native")
+                    ok(f"{mode} NOTE and details colors with {theme}, textsize {size}")
+
+            lua("vim.cmd('set background=light | colorscheme default')")
+            lua("vim.cmd('hi MdRenderMath guifg=#ffffff guibg=#007373')")
+            check_colors(((b"BodyMath", b"38;2;255;255;255", b"48;2;0;115;115"),), False)
+            lua("vim.cmd('hi CustomNote guifg=#eeeeee guibg=#121212 | hi! link MdRenderAlertNoteBg CustomNote')")
+            samples = tuple((word, b"38;2;238;238;238", b"48;2;18;18;18") for word in (b"NoteTitle", b"NoteLink"))
+            check_colors(samples, True)
+            lua("vim.fn.search('NoteLink', 'w')")
+            check_colors(samples, False)
+            lua("vim.api.nvim_win_set_cursor(0,{1,0})")
+            ok(f"{mode} respects live highlight links and keeps linked math readable")
+
+            for theme, override, ink, paper in (
+                ("default", "{fg=0xeeeeee,bg=0x182039}", b"38;2;238;238;238", b"48;2;24;32;57"),
+                ("zaibatsu", "{link='NormalFloat'}", b"38;2;14;0;36", b"48;2;255;255;255"),
+            ):
+                lua("(function() vim.o.background='light'; "
+                    "vim.api.nvim_create_autocmd('ColorScheme', {once=true,callback=function() "
+                    f"vim.api.nvim_set_hl(0,'MdRenderAlertNoteBg',{override}) end}}); "
+                    f"vim.cmd.colorscheme('{theme}'); return true end)()")
+                samples = ((b"NoteTitle", ink, paper), (b"NoteLink", ink, paper),
+                           (b"NoteMark", b"38;2;255;236;128", b"48;2;59;54;0"))
+                check_colors(samples, True)
+                lua("vim.fn.search('NoteLink', 'w')")
+                check_colors(samples, False)
+                lua("vim.api.nvim_win_set_cursor(0,{1,0})")
+                check_colors(samples, True)
+                ok(f"{mode} keeps the {theme} block override when entering and leaving a link")
+
+                if theme == "default":
+                    # Change just one layer at a time without reinitializing the preview.
+                    lua("vim.cmd('hi MdRenderAlertNoteBg guifg=#182039 guibg=#eeeeee')")
+                    check_colors(((b"NoteTitle", b"38;2;24;32;57", b"48;2;238;238;238"),
+                                  (b"NoteLink", b"38;2;24;32;57", b"48;2;238;238;238")), True)
+                    lua("vim.cmd('hi MdRenderH1 guifg=#eeeeee guibg=#182039 gui=bold,nocombine')")
+                    check_colors(samples, True)
+                    lua("vim.fn.search('NoteLink', 'w')")
+                    check_colors(samples, False)
+                    lua("vim.api.nvim_win_set_cursor(0,{1,0})")
+                    ok(f"{mode} follows live block and heading changes without a preview rebuild")
+
+        if mode == "pager":
             # Read back the two margin cells from Kitty's own grid. The OSC
             # run alone cannot tell us what background the reserved row got.
             row = lua("(function() local s = require('md-render.preview')._sessions[vim.api.nvim_get_current_buf()]; "

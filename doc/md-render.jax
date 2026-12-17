@@ -1643,8 +1643,7 @@ b:md_render ~
 Todo, Success, Question, Failure, Danger, Bug, Example, Quote）について:
 
   *MdRenderAlert{Type}*   アラートヘッダの文字色（太字）
-  *MdRenderAlert{Type}Bg* アラートの背景色（アラート fg と NormalFloat bg
-                        からブレンド）
+  *MdRenderAlert{Type}Bg* アラートの背景色と任意の文字色
 
 TIP の RGB 文字色は `DiagnosticOk`、未指定なら `DiagnosticHint` に従う。
 IMPORTANT と EXAMPLE には、既定の背景色または Bg グループで指定した RGB
@@ -1672,6 +1671,17 @@ Details ~
 リンク内の既定のタグと数式はリンクの配色を使う。明示的に設定した
 MdRender* の配色が優先される。これらのグループの変更は、キャッシュした
 プレビューでも再描画時に反映される。
+
+既定の背景色は `NormalFloat` をもとに作る。`Normal` の文字色との
+コントラスト比が 3:1 未満の場合、フロートを含むすべてのプレビューで
+`Normal` の文字色と背景色をもとにした配色を使うことがある。両グループの
+RGB 値が揃い、本文のコントラスト比が 4.5:1 以上で、見出し、MdRender の
+インライン書式、アラート名、枠線の検査にも通った場合に限る。
+
+テーマ読み込み時に、アラートと details のハイライトグループ間のリンクを
+たどり、未指定の色を決める。明示的な設定が優先される。`Bold` や `Italic` の
+色を変えてもブロック全体の背景色は変わらない。強調部分に特定の背景色が
+必要な場合は、そのグループに文字色と背景色を両方指定する。
 
 画像 ~
 

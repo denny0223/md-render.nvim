@@ -1472,7 +1472,7 @@ b:md_render ~
 Todo、Success、Question、Failure、Danger、Bug、Example、Quote：
 
   *MdRenderAlert{Type}*   提示標題的前景色，使用粗體。
-  *MdRenderAlert{Type}Bg* 提示背景色，由提示前景色與 NormalFloat 背景色混合。
+  *MdRenderAlert{Type}Bg* 提示底色，也可以指定文字顏色。
 
 TIP 使用 `DiagnosticOk` 的 RGB 前景色，未指定時沿用 `DiagnosticHint`。
 IMPORTANT 和 EXAMPLE 各自依預設底色或 Bg 群組指定的 RGB 底色，選用對比
@@ -1497,6 +1497,15 @@ DETAILS 區塊 ~
 完整配色，連結內的預設標籤和數學式就沿用連結配色。明確指定的
 MdRender* 群組配色優先。直接修改這些群組後，畫面重畫時就會套用
 新配色，重新開啟快取的預覽也一樣。
+
+預設用 `NormalFloat` 的背景色調出區塊底色。若與 `Normal` 字色的對比低於
+3:1，所有預覽視窗（含浮窗）都可能改用 `Normal` 的字色和背景色重新配色。
+只有兩組 RGB 資料齊全、新的正文對比至少達 4.5:1，且標題、MdRender 行內
+樣式、提示標籤和框線通過對比檢查時才會切換。
+
+載入主題時，外掛會依提示和 details 群組之間的連結，為未指定的部分配色。
+自行指定的樣式優先。`Bold` 和 `Italic` 的自訂顏色不會改變整個區塊的底色。
+若粗斜體需要特定底色，請在該群組同時設定字色和底色。
 
 圖片 ~
 

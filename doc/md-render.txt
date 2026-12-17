@@ -481,6 +481,13 @@ still registered as deprecated aliases — see |md-render-deprecated-commands|.
 	q in the image tab returns to the document. Invoked from another
 	Markdown source, this replaces the previous document's tab preview.
 
+	The float and the tab both follow the source while they are open.  An
+	edit to the source buffer is redrawn in the preview, whichever window
+	or plugin made it, and so is a write to the file by another program.
+	The latter re-reads the source with |:checktime|, so it only happens
+	when 'autoread' is on and the source has no unsaved changes; otherwise
+	Neovim asks about the change at its usual time.
+
 							    *:MdRender-toggle*
 :MdRender toggle ~
 	Toggle the current window between source and render mode in place

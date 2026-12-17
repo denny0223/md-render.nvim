@@ -12,7 +12,7 @@ local function hl(group)
   return vim.api.nvim_get_hl(0, { name = group, link = false })
 end
 
-local function colorscheme(groups)
+local function colorscheme(groups, name)
   vim.api.nvim_create_autocmd("ColorScheme", {
     once = true,
     callback = function()
@@ -21,12 +21,17 @@ local function colorscheme(groups)
       end
     end,
   })
-  vim.cmd.colorscheme "default"
+  vim.cmd.colorscheme(name or "default")
+  -- A custom NOTE can already have a foreground before the scheduled setup.
+  local done = false
+  vim.schedule(function()
+    done = true
+  end)
   assert(
     vim.wait(1000, function()
-      return hl("MdRenderAlertNote").fg ~= nil
+      return done
     end),
-    "alert defaults were not restored after ColorScheme"
+    "ColorScheme callbacks did not finish"
   )
 end
 
@@ -120,6 +125,33 @@ check(
 local tip = hl "MdRenderAlertTip"
 check(tip.fg == 0xff0000 and tip.italic, "an explicit header survives setup")
 check(hl("MdRenderAlertTipBg").bg == 0x5c4343, "the automatic tint follows the explicit red foreground")
+
+local function check_pair(group, fg, bg)
+  local actual = hl(group)
+  check(actual.fg == fg and actual.bg == bg, group .. " got " .. vim.inspect(actual))
+end
+
+-- Code keeps String's foreground. Only replace an unreadable default tint
+-- when the alternative clears the contrast threshold.
+vim.wo.winhighlight = "String:ErrorMsg,NormalFloat:Normal"
+vim.cmd "redraw!"
+colorscheme({}, "evening")
+vim.wo.winhighlight = ""
+vim.cmd "redraw!"
+check_pair("MdRenderInlineCode", 0xffa0a0, 0x3f4352)
+colorscheme({}, "elflord")
+check_pair("MdRenderInlineCode", 0xff00ff, 0x131826)
+colorscheme({ MdRenderInlineCode = { fg = 0x121212, bg = 0x131313 } }, "evening")
+check_pair("MdRenderInlineCode", 0x121212, 0x131313)
+for _, fg in ipairs { 0x000000, 0xeeeeee } do
+  colorscheme {
+    Normal = { bg = 0xffffff },
+    NormalFloat = { bg = 0xdddddd },
+    Comment = { fg = 0xffffff },
+    String = { fg = fg },
+  }
+  check_pair("MdRenderInlineCode", fg, 0xe7e7e7)
+end
 
 assert(#failures == 0, table.concat(failures, "\n"))
 print(("alert_color_test: %d assertions passed"):format(checked))

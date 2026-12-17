@@ -42,19 +42,51 @@ local function luminance(rgb)
   return 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
 end
 
+local function contrast(fg, bg)
+  local ink, paper = luminance(fg), luminance(bg)
+  return (math.max(ink, paper) + 0.05) / (math.min(ink, paper) + 0.05)
+end
+
 local function alert_purple(normal_bg, override_bg, previous_fg)
   -- Each candidate changes its own tinted background unless the theme supplied one.
-  local function contrast(fg)
-    local ink = luminance(fg)
-    local paper = luminance(override_bg or blend_color(fg, normal_bg, ALERT_TINT))
-    return (math.max(ink, paper) + 0.05) / (math.min(ink, paper) + 0.05)
+  local function ratio(fg)
+    return contrast(fg, override_bg or blend_color(fg, normal_bg, ALERT_TINT))
   end
   -- Light and dark foregrounds from Primer's purple palette.
   local light, dark = 0xe2c5ff, 0x3e1f79
-  local light_ratio, dark_ratio = contrast(light), contrast(dark)
+  local light_ratio, dark_ratio = ratio(light), ratio(dark)
   local best_ratio = math.max(light_ratio, dark_ratio)
-  if best_ratio < 4.5 and contrast(previous_fg) > best_ratio then return previous_fg end
+  if best_ratio < 4.5 and ratio(previous_fg) > best_ratio then return previous_fg end
   return light_ratio >= dark_ratio and light or dark
+end
+
+-- Resolving links with link=false can pick up the current window's winhighlight.
+local function global_highlights()
+  local captures
+  return function(group)
+    local name, seen = group, {}
+    while name and not seen[name] do
+      seen[name] = true
+      local hl = vim.api.nvim_get_hl(0, { name = name, create = false })
+      if hl.link then
+        name = hl.link
+      elseif name:sub(1, 1) == "@" and not next(hl) then
+        -- Completion omits stale links left by a previous colorscheme but
+        -- includes a deliberately empty capture, which stops inheritance.
+        if not captures then
+          captures = {}
+          for _, key in ipairs(vim.fn.getcompletion("@", "highlight")) do
+            captures[key:lower()] = true
+          end
+        end
+        if captures[name:lower()] then return hl end
+        name = name:match "^(.+)%.[^.]+$"
+      else
+        return hl
+      end
+    end
+    return name and { link = name } or {}
+  end
 end
 
 --- Set up heading highlight groups (MdRenderH1..MdRenderH6).
@@ -160,23 +192,19 @@ function M.setup_image_placeholder_highlight()
   vim.api.nvim_set_hl(0, "MdRenderImagePlaceholder", { fg = fg, bg = bg, default = true })
 end
 
---- Set up inline code highlight group (MdRenderInlineCode).
---- fg follows String so the existing color cue is preserved; bg is a subtle
---- neutral tint (Comment fg blended with Normal bg) so backtick spans stay
---- visually distinct from headings even when the colorscheme paints both green.
+--- Keep String's color and a distinct background even inside a heading.
 function M.setup_inline_code_highlight()
-  local normal_hl = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false })
-  if not normal_hl.bg then normal_hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false }) end
-  local normal_bg = normal_hl.bg or 0x1e1e2e
-  local comment_hl = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
-  local tint = comment_hl.fg or 0x888888
-  local bg = blend_color(tint, normal_bg, 0.3)
-  local string_hl = vim.api.nvim_get_hl(0, { name = "String", link = false })
-  if string_hl.fg then
-    vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = string_hl.fg, bg = bg, default = true })
-  else
-    vim.api.nvim_set_hl(0, "MdRenderInlineCode", { bg = bg, default = true })
+  local highlight = global_highlights()
+  local fg = highlight("String").fg
+  local tint = highlight("Comment").fg or 0x888888
+  local normal = highlight("Normal").bg
+  local bg = blend_color(tint, highlight("NormalFloat").bg or normal or 0x1e1e2e, 0.3)
+  if fg and normal and contrast(fg, bg) < 3 then
+    -- String was chosen for Normal. Halve the tint to stay closer to that base.
+    local candidate = blend_color(tint, normal, 0.15)
+    if contrast(fg, candidate) >= 3 then bg = candidate end
   end
+  vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = fg, bg = bg, default = true })
 end
 
 -- Run after the colorscheme and user ColorScheme callbacks have defined their

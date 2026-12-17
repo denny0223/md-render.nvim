@@ -363,8 +363,137 @@ function M.remap_view(view, old, new)
   return view
 end
 
+-- Links supply the base color. A tag or formula inside the label keeps
+-- its own colors, just like a mark or code span.
+local container_layer = { MdRenderTag = 2, MdRenderMath = 3, MdRenderHighlight = 4, MdRenderInlineCode = 5 }
+function M.container_heading_styles(groups)
+  local layers = { {}, {}, {}, {}, {} }
+  for _, group in ipairs(groups) do
+    local layer = layers[container_layer[group.hl] or 1]
+    layer[#layer + 1] = group
+  end
+  for i = 2, #layers do
+    vim.list_extend(layers[1], layers[i])
+  end
+  return layers[1]
+end
+
+-- :hi! link can retain default=true. Remember the targets we requested,
+-- not the links already present when a preview is reopened.
+local default_links = {}
+function M.set_inline_default(name, style)
+  default_links[name:lower()] = style.link and style.link:lower()
+  style.default = true
+  vim.api.nvim_set_hl(0, name, style)
+end
+
+-- Cache resolved colors only for one redraw.
+function M.container_colors()
+  return vim.defaulttable(function(name)
+    local source = vim.api.nvim_get_hl(0, { name = name, create = false })
+    local hl = source.link and vim.api.nvim_get_hl(0, { name = name, link = false }) or source
+    -- Extmarks use the spelling from the first definition. Names are case-insensitive.
+    local key = name:lower()
+    local default = source.default and (not source.link or source.link:lower() == default_links[key])
+    local heading = key:match "^mdrenderh%d$" ~= nil
+    local link = key:match "^mdrenderlink" ~= nil
+    local label = key == "mdrendermath" or key == "mdrendertag"
+    return {
+      style = hl,
+      heading = heading,
+      link = link,
+      label = label,
+      paired = hl.fg and hl.bg and (heading or link or not default),
+      inherits = not hl.bg and default and (heading or link or label),
+    }
+  end)
+end
+
+-- Apply the link cue last so a nested style inheriting a nocombine pair
+-- cannot erase it. Explicit link styles keep their own underline setting.
+function M.inherited_style(colors, block, heading, name, link)
+  local target = colors[name]
+  local parent = (target.label and link) or (heading and colors[heading].paired and heading) or block
+  if not colors[parent].paired then return end
+  -- The URL supplies the color in body text. Heading footnotes use Special.
+  local inherits = target.inherits or (heading and name:lower() == "special" and not target.style.bg)
+  local underline = target.link and (inherits or target.style.underline)
+  return inherits and parent, underline and "MdRenderLinkUnderline"
+end
+
+-- Unlike OSC runs, a paragraph's link and label can have different extents.
+local function enclosing_link(links, mark)
+  if not links then return end
+  for _, link in ipairs(links) do
+    if link[3] <= mark[3] and mark[4].end_col <= link[4].end_col then return link[4].hl_group end
+  end
+end
+
+local ns_color = vim.api.nvim_create_namespace "md_render_container_color"
+local function overlay(buf, mark, name, priority)
+  vim.api.nvim_buf_set_extmark(buf, ns_color, mark[2], mark[3], {
+    hl_group = name,
+    ephemeral = true,
+    end_col = mark[4].end_col,
+    priority = priority,
+  })
+end
+
+-- Only inspect visible marks when the document actually uses a color pair.
+-- The ordinary preview and OSC 66 both consult the same group names.
+local colors
+vim.api.nvim_set_decoration_provider(ns_color, {
+  on_win = function(_, _, buf)
+    local groups = vim.b[buf].md_render_color_groups
+    if not groups then return false end
+    colors = M.container_colors()
+    for name in pairs(groups) do
+      if colors[name].paired then return true end
+    end
+    return false
+  end,
+  on_range = function(_, _, buf, first, _, last, col)
+    if col == 0 then last = last - 1 end
+    if last < first then return end
+    local marks = vim.api.nvim_buf_get_extmarks(
+      buf,
+      vim.b[buf].md_render_box_ns,
+      { first, 0 },
+      { last, -1 },
+      { details = true, type = "highlight" }
+    )
+    local blocks, headings, links = {}, {}, {}
+    for _, mark in ipairs(marks) do
+      local row, style = mark[2], mark[4]
+      if style.hl_eol then blocks[row] = style.hl_group end
+      if type(style.hl_group) == "string" then
+        local color = colors[style.hl_group]
+        if color.heading then headings[row] = style.hl_group end
+        if color.link and color.paired then
+          links[row] = links[row] or {}
+          table.insert(links[row], mark)
+        end
+      end
+    end
+    for _, mark in ipairs(marks) do
+      local row, style = mark[2], mark[4]
+      if blocks[row] and type(style.hl_group) == "string" then
+        local link = colors[style.hl_group].label and enclosing_link(links[row], mark)
+        local parent, underline = M.inherited_style(colors, blocks[row], headings[row], style.hl_group, link)
+        if parent then overlay(buf, mark, parent, style.priority + 1) end
+        if underline then overlay(buf, mark, underline, vim.hl.priorities.user - 1) end
+      end
+    end
+  end,
+})
+
+-- Leave one priority for the inherited color before the next inline layer.
+local function boxed_priority(layer)
+  return vim.hl.priorities.treesitter + 2 * layer
+end
+
 --- Stack overlapping heading styles in document order, below user highlights.
-local function apply_heading_highlights(buf, ns, row, groups, length)
+local function apply_heading_highlights(buf, ns, row, groups, length, block)
   local boundaries = {}
   for _, group in ipairs(groups) do
     boundaries[#boundaries + 1] = group.col
@@ -377,7 +506,7 @@ local function apply_heading_highlights(buf, ns, row, groups, length)
       local stack, seen = {}, {}
       for index = #groups, 1, -1 do
         local group = groups[index]
-        local key = group.hl .. ":" .. tostring(group.hl_eol == true)
+        local key = group.hl
         if not seen[key] and group.col <= first and (group.end_col == -1 or group.end_col >= last) then
           table.insert(stack, 1, group)
           seen[key] = true
@@ -388,8 +517,7 @@ local function apply_heading_highlights(buf, ns, row, groups, length)
         vim.api.nvim_buf_set_extmark(buf, ns, row, first, {
           end_col = last,
           hl_group = group.hl,
-          hl_eol = group.hl_eol,
-          priority = vim.hl.priorities.treesitter + layer,
+          priority = block and boxed_priority(layer) or vim.hl.priorities.treesitter + layer,
         })
       end
     end
@@ -398,27 +526,46 @@ end
 
 -- Both full rebuilds and single-row edits install the same extmarks.
 function M.apply_inline_marks(buf, ns, content, offset, only)
-  for _, hl_info in ipairs(content.highlights) do
-    local line_text = content.lines[hl_info.line + 1]
-    if line_text and (not only or only == hl_info.line) then
-      if content.heading_lines and content.heading_lines[hl_info.line] then
-        apply_heading_highlights(buf, ns, hl_info.line + offset, hl_info.groups, #line_text)
-        goto next_highlight
+  local blocks, groups = {}, {}
+  for _, info in ipairs(content.highlights) do
+    local line = info.line
+    local text = content.lines[line + 1]
+    if text and (not only or only == line) then
+      local last = info.groups[#info.groups]
+      local block = last and last.hl_eol and last.hl
+      if block then
+        blocks[line] = block
+        groups[block] = true
       end
-      for _, group in ipairs(hl_info.groups) do
-        local end_col = group.end_col
-        if end_col == -1 or end_col > #line_text then end_col = #line_text end
-        local extmark_opts = {
-          end_col = end_col,
-          hl_group = group.hl,
-        }
-        if group.hl_eol then extmark_opts.hl_eol = true end
-        vim.api.nvim_buf_set_extmark(buf, ns, hl_info.line + offset, group.col, extmark_opts)
+      local stack = content.heading_lines and content.heading_lines[line] and {}
+      for _, group in ipairs(info.groups) do
+        if block and (group.hl:match "^MdRenderLink" or group.hl:match "^MdRenderH%d$") then groups[group.hl] = true end
+        -- Keep whole-line backgrounds intact, including nested borders.
+        if stack and not group.hl_eol then
+          stack[#stack + 1] = group
+        else
+          local priority
+          if group.hl_eol or group.hl == "MdRenderDetailsBg" then
+            priority = vim.hl.priorities.syntax
+          elseif block then
+            priority = boxed_priority(container_layer[group.hl] or 0)
+          end
+          vim.api.nvim_buf_set_extmark(buf, ns, line + offset, group.col, {
+            end_col = group.end_col == -1 and #text or math.min(group.end_col, #text),
+            hl_group = group.hl,
+            hl_eol = group.hl_eol,
+            priority = priority,
+          })
+        end
       end
+      if stack then apply_heading_highlights(buf, ns, line + offset, stack, #text, block) end
     end
-    ::next_highlight::
   end
 
+  if not only then
+    vim.b[buf].md_render_color_groups = next(groups) and groups or nil
+    vim.b[buf].md_render_box_ns = ns
+  end
   for _, link in ipairs(content.link_metadata) do
     local line_text = content.lines[link.line + 1]
     if line_text and (not only or only == link.line) then
@@ -426,12 +573,13 @@ function M.apply_inline_marks(buf, ns, content, offset, only)
       local col_end = link.col_end
       if col_start > #line_text then goto next_link end
       if col_end > #line_text then col_end = #line_text end
+      -- Footnotes may rely on the URL for color. Keep it below marks and code.
+      local block = blocks[link.line]
       vim.api.nvim_buf_set_extmark(buf, ns, link.line + offset, col_start, {
         end_col = col_end,
-        -- Heading links already belong to the ordered style stack.
-        hl_group = not (content.heading_lines and content.heading_lines[link.line])
-            and require("md-render.links").highlight(link.url)
+        hl_group = not (content.heading_lines and content.heading_lines[link.line]) and Links.highlight(link.url)
           or nil,
+        priority = block and boxed_priority(1) or nil,
         url = link.url,
       })
     end

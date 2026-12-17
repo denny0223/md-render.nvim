@@ -81,6 +81,8 @@ local function global_highlights()
         end
         if captures[name:lower()] then return hl end
         name = name:match "^(.+)%.[^.]+$"
+      elseif name ~= group and name:lower():match "^mdrender" and not next(hl) then
+        return { link = name } -- the target has yet to be defined
       else
         return hl
       end
@@ -95,53 +97,156 @@ end
 --- a heading background (e.g. tokyonight) render the same way in the
 --- preview buffer as in the source buffer. `bold` is forced as a fallback
 --- for colorschemes that omit it.
-function M.setup_heading_highlights()
+local function setup_heading_highlights(highlight)
   for level = 1, 6 do
     local hl_name = "MdRenderH" .. level
     local ts_name = "@markup.heading." .. level .. ".markdown"
-    local ts_hl = vim.api.nvim_get_hl(0, { name = ts_name, link = false })
+    local ts_hl = highlight(ts_name)
     if ts_hl.fg or ts_hl.bg then
       ts_hl.bold = true
-      ts_hl.default = true
-      vim.api.nvim_set_hl(0, hl_name, ts_hl)
+      M.display_utils.set_inline_default(hl_name, ts_hl)
     else
-      vim.api.nvim_set_hl(0, hl_name, { link = "Title", default = true })
+      M.display_utils.set_inline_default(hl_name, { link = "Title" })
     end
   end
 end
 
---- Set up alert highlight groups (MdRenderAlert* and MdRenderAlert*Bg)
+-- Preview windows share the same callout and details groups.
+local function container_palette(highlight)
+  local normal, float = highlight "Normal", highlight "NormalFloat"
+  local palette = { base = float.bg or normal.bg or 0x1e1e2e, normal = normal, float = float }
+  if not (normal.fg and normal.bg and float.fg and float.bg) then return palette end
+  local styles = {}
+  for _, name in ipairs {
+    "MdRenderH1",
+    "MdRenderH2",
+    "MdRenderH3",
+    "MdRenderH4",
+    "MdRenderH5",
+    "MdRenderH6",
+    "MdRenderLink",
+    "MdRenderLinkAnchor",
+    "MdRenderLinkObsidian",
+    "MdRenderTag",
+    "MdRenderMath",
+    "MdRenderHighlight",
+    "MdRenderInlineCode",
+  } do
+    local style = highlight(name)
+    if style.link then return palette end
+    styles[#styles + 1] = style
+  end
+  palette.styles = styles
+  return palette
+end
+
+-- A shared preview buffer can move between a float and a normal window.
+-- Switch both colors together only if neither window loses readable text.
+local function container_colors(palette, label, override, tint, purple)
+  local function candidate(base)
+    local accent = purple and alert_purple(base, override.bg, tint) or tint
+    return accent, blend_color(accent, base, ALERT_TINT)
+  end
+  local fg, bg = candidate(palette.base)
+  local normal = palette.normal
+  local original = { bg = bg, default = true }
+  if not palette.styles or next(override) or contrast(normal.fg, bg) >= 3 then return fg, original end
+
+  local new_fg, new_bg = candidate(normal.bg)
+  if contrast(normal.fg, new_bg) < 4.5 then return fg, original end
+  local function preserved(style)
+    local old = contrast(style.fg or palette.float.fg, style.bg or bg)
+    local new = contrast(style.fg or normal.fg, style.bg or new_bg)
+    return new >= math.min(old, 4.5)
+  end
+  for _, style in ipairs(palette.styles) do
+    if not preserved(style) then return fg, original end
+  end
+  if next(label) then
+    if not preserved(label) then return fg, original end
+  elseif contrast(new_fg, new_bg) < math.min(contrast(fg, bg), 4.5) then
+    return fg, original
+  end
+  return new_fg, { fg = normal.fg, bg = new_bg, default = true }
+end
+
+-- Set fixed label colors first. Only IMPORTANT and EXAMPLE depend on their
+-- final background, which may in turn come from another block.
+local function setup_container_highlights(highlight, only)
+  local pending, purple_tints = {}, {}
+  local function add(name, base)
+    local bar = name == "Details"
+    local group = bar and "MdRenderDetailsBar" or "MdRenderAlert" .. name
+    local background = bar and "MdRenderDetailsBg" or group .. "Bg"
+    local purple = name == "Important" or name == "Example"
+    local tint = highlight(base).fg
+    if name == "Tip" and not tint then tint = highlight("DiagnosticHint").fg end
+    tint = tint or (bar and 0x888888 or 0xffffff)
+    if purple then
+      -- An explicit background fixes the label before inline styles borrow it.
+      local bg = highlight(background).bg
+      if bg then
+        vim.api.nvim_set_hl(0, group, { fg = alert_purple(nil, bg, tint), bold = true, default = true })
+        return
+      end
+      purple_tints[group:lower()] = tint
+    else
+      vim.api.nvim_set_hl(0, group, { fg = tint, bold = not bar, default = true })
+    end
+
+    pending[#pending + 1] = function(palette, mode)
+      local label, override = highlight(group), highlight(background)
+      if override.link and mode ~= "fallback" then return false end
+      if label.link and mode == "ready" then return false end
+
+      -- TIP and the purple alerts use their label color for the tint too.
+      local accent, choose_purple = tint, purple
+      if name == "Tip" or purple then
+        local linked = label.link and purple_tints[label.link:lower()]
+        if label.fg then
+          accent, choose_purple = label.fg, false
+        elseif linked then
+          accent, choose_purple = linked, true
+        end
+      end
+      local fg, bg = container_colors(palette, label, override, accent, choose_purple)
+      if purple then vim.api.nvim_set_hl(0, group, { fg = fg, bold = true, default = true }) end
+      vim.api.nvim_set_hl(0, background, bg)
+      return true
+    end
+  end
+  if only ~= "details" then
+    for name, base in pairs(ALERT_HL_BASES) do
+      add(name, base)
+    end
+  end
+  if only ~= "alerts" then add("Details", "FloatBorder") end
+
+  local palette = container_palette(highlight)
+  local function resolve(mode)
+    local count = #pending
+    for i = count, 1, -1 do
+      if pending[i](palette, mode) then table.remove(pending, i) end
+    end
+    return #pending < count
+  end
+  -- When two blocks share a label and a tint in opposite directions, settle
+  -- the tint first. Only broken or cyclic links still lack a color after that.
+  while #pending > 0 do
+    if not resolve "ready" and not resolve "tints" then resolve "fallback" end
+  end
+end
+
+function M.setup_heading_highlights()
+  setup_heading_highlights(global_highlights())
+end
+
 function M.setup_alert_highlights()
-  local function highlight(name)
-    return vim.api.nvim_get_hl(0, { name = name, link = false })
-  end
-  local normal_bg = highlight("NormalFloat").bg or highlight("Normal").bg or 0x1e1e2e
-
-  for name, base_hl_name in pairs(ALERT_HL_BASES) do
-    local group = "MdRenderAlert" .. name
-    local fg = highlight(base_hl_name).fg
-    if name == "Tip" then
-      fg = highlight(group).fg or fg or highlight("DiagnosticHint").fg
-    elseif name == "Important" or name == "Example" then
-      fg = highlight(group).fg or alert_purple(normal_bg, highlight(group .. "Bg").bg, fg or 0xFFFFFF)
-    end
-    fg = fg or 0xFFFFFF
-    vim.api.nvim_set_hl(0, group, { fg = fg, bold = true, default = true })
-    vim.api.nvim_set_hl(0, group .. "Bg", { bg = blend_color(fg, normal_bg, ALERT_TINT), default = true })
-  end
+  setup_container_highlights(global_highlights(), "alerts")
 end
 
---- Set up <details> highlight groups (MdRenderDetailsBg)
 function M.setup_details_highlights()
-  local normal_hl = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false })
-  if not normal_hl.bg then normal_hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false }) end
-  local normal_bg = normal_hl.bg or 0x1e1e2e
-
-  local border_hl = vim.api.nvim_get_hl(0, { name = "FloatBorder", link = false })
-  local fg = border_hl.fg or 0x888888
-  local bg = blend_color(fg, normal_bg, 0.1)
-  vim.api.nvim_set_hl(0, "MdRenderDetailsBg", { bg = bg, default = true })
-  vim.api.nvim_set_hl(0, "MdRenderDetailsBar", { fg = fg, bg = bg, default = true })
+  setup_container_highlights(global_highlights(), "details")
 end
 
 --- Set up all highlight groups used by md-render
@@ -151,20 +256,19 @@ function M.setup_highlights()
   vim.api.nvim_set_hl(0, "Italic", { italic = true, default = true })
   -- Obsidian ==highlight== marker
   vim.api.nvim_set_hl(0, "MdRenderHighlight", { bg = "#3b3600", fg = "#ffec80", default = true })
-  -- Obsidian #tag
-  vim.api.nvim_set_hl(0, "MdRenderTag", { link = "Label", default = true })
-  -- Inline/block math
-  vim.api.nvim_set_hl(0, "MdRenderMath", { link = "Special", default = true })
+  local set_inline = M.display_utils.set_inline_default
+  set_inline("MdRenderTag", { link = "Label" })
+  set_inline("MdRenderMath", { link = "Special" })
   -- Keep the theme's link style, supplying only its missing foreground colors.
-  local link_hl = vim.api.nvim_get_hl(0, { name = "Underlined", link = false })
-  local fallback = vim.api.nvim_get_hl(0, { name = "DiagnosticInfo", link = false })
+  local highlight = global_highlights()
+  local link_hl = highlight "Underlined"
+  local fallback = highlight "DiagnosticInfo"
   link_hl.fg, link_hl.ctermfg = link_hl.fg or fallback.fg, link_hl.ctermfg or fallback.ctermfg
-  link_hl.default = true
-  vim.api.nvim_set_hl(0, "MdRenderLink", link_hl)
-  -- Internal anchor links (#heading)
-  vim.api.nvim_set_hl(0, "MdRenderLinkAnchor", { link = "DiagnosticHint", default = true })
-  -- Obsidian wikilinks ([[...]])
-  vim.api.nvim_set_hl(0, "MdRenderLinkObsidian", { link = "Special", default = true })
+  link_hl.link = nil
+  set_inline("MdRenderLink", link_hl)
+  vim.api.nvim_set_hl(0, "MdRenderLinkUnderline", { underline = true, default = true })
+  set_inline("MdRenderLinkAnchor", { link = "DiagnosticHint" })
+  set_inline("MdRenderLinkObsidian", { link = "Special" })
   -- MdRenderSplit shadow cursor (marks the unfocused side's matching line)
   vim.api.nvim_set_hl(0, "MdRenderShadowCursor", { link = "CursorLine", default = true })
   -- Preview float footer (status info drawn on the bottom border).
@@ -174,20 +278,17 @@ function M.setup_highlights()
   vim.api.nvim_set_hl(0, "MdRenderFooterName", { link = "FloatTitle", default = true })
   vim.api.nvim_set_hl(0, "MdRenderFooterBar", { link = "FloatTitle", default = true })
   vim.api.nvim_set_hl(0, "MdRenderFooterBarEmpty", { link = "FloatBorder", default = true })
-  M.setup_heading_highlights()
-  M.setup_alert_highlights()
-  M.setup_details_highlights()
-  M.setup_image_placeholder_highlight()
+  setup_heading_highlights(highlight)
   M.setup_inline_code_highlight()
+  M.setup_image_placeholder_highlight()
+  setup_container_highlights(highlight)
 end
 
 --- Set up image placeholder highlight group (MdRenderImagePlaceholder)
 function M.setup_image_placeholder_highlight()
-  local normal_hl = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false })
-  if not normal_hl.bg then normal_hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false }) end
-  local normal_bg = normal_hl.bg or 0x1e1e2e
-  local comment_hl = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
-  local fg = comment_hl.fg or 0x888888
+  local highlight = global_highlights()
+  local normal_bg = highlight("NormalFloat").bg or highlight("Normal").bg or 0x1e1e2e
+  local fg = highlight("Comment").fg or 0x888888
   local bg = blend_color(fg, normal_bg, 0.12)
   vim.api.nvim_set_hl(0, "MdRenderImagePlaceholder", { fg = fg, bg = bg, default = true })
 end

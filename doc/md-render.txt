@@ -1644,6 +1644,8 @@ INLINE FORMATTING ~
   *MdRenderMath*        Inline/block math (links to `Special`)
   *MdRenderLink*        External and local-file links (copies `Underlined`;
                         missing RGB/cterm foregrounds use `DiagnosticInfo`)
+  *MdRenderLinkUnderline*
+                        Underline for links that use heading or block colors
   *MdRenderLinkAnchor*  Anchor links `#heading`
                         (links to `DiagnosticHint`)
 							  *MdRenderLinkObsidian*
@@ -1665,8 +1667,7 @@ For each alert type ({Type} = Note, Tip, Important, Warning, Caution,
 Abstract, Todo, Success, Question, Failure, Danger, Bug, Example, Quote):
 
   *MdRenderAlert{Type}*   Alert header text color (bold)
-  *MdRenderAlert{Type}Bg* Alert background color (blended from alert
-                        fg and NormalFloat bg)
+  *MdRenderAlert{Type}Bg* Alert tint and optional text color
 
 TIP uses the `DiagnosticOk` RGB foreground, falling back to `DiagnosticHint`.
 IMPORTANT and EXAMPLE each use the light or dark purple with better contrast
@@ -1677,8 +1678,35 @@ RGB color set by your colorscheme also tints the default background.
 
 DETAILS ~
 
-  *MdRenderDetailsBg*   `<details>` section background color
-  *MdRenderDetailsBar*  `<details>` section border/indicator
+  *MdRenderDetailsBg*   `<details>` tint and optional text color
+  *MdRenderDetailsBar*  Border, with no background by default
+
+Colors in alerts and expanded details ~
+
+In headings, paragraphs and tables, inline code has the highest color
+priority, followed by marks, math, tags and links. A linked formula keeps
+its explicitly assigned colors and remains clickable. At both normal and
+enlarged sizes, headings inherit missing colors from the outermost block,
+then the window.
+
+If you set both RGB colors on a block's Bg group, directly or through a link,
+default headings without a background use the block's text color. Default
+links, tags, math and footnote references also use this color unless they
+have a background of their own. A heading with both colors supplies the
+pair for its text instead. If a link has both colors, default tags and math
+in its label use that pair. Explicit MdRender* overrides take precedence.
+Changes to these groups take effect on redraw, even in a cached preview.
+
+The default tint uses `NormalFloat`. If the contrast with `Normal` text falls
+below 3:1, the plugin may use `Normal` text and a tint based on `Normal` in
+all previews, including floats. This requires both RGB pairs, at least 4.5:1
+for body text, and a contrast check for headings, MdRender inline groups,
+alert labels and borders.
+
+When the theme loads, the plugin follows links between alert and details
+groups before choosing the remaining colors. Explicit styles take precedence.
+Custom `Bold` and `Italic` colors do not change the block tint. For emphasis
+that needs a specific background, set both colors in the highlight group.
 
 IMAGE ~
 

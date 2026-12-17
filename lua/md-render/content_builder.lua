@@ -1058,7 +1058,7 @@ end
 ---@param autolinks? MdRender.Autolink[]
 ---@param ref_links? table<string, string>
 ---@param source_lines? integer[] original source rows of the paragraph
----@param block_context? {heading_level?: integer, heading_source?: string, list_marker?: boolean, raw_html?: boolean, quote_prefix?: string} accepted document block syntax
+---@param block_context? {heading_level?: integer, heading_source?: string, list_marker?: boolean, raw_html?: boolean, quote_prefix?: string, in_callout?: boolean} accepted document block syntax
 ---@return string? alert_type Alert type if this line is an alert header
 ---@return string? fold_mod Fold modifier ("+" or "-") if this is a foldable callout
 function ContentBuilder:add_markdown_line(
@@ -1146,6 +1146,9 @@ function ContentBuilder:add_markdown_line(
   local plain_heading = backend == "plain" or not self.text_scale
   if heading_content then
     level = tonumber(md_highlights[1].hl:match "^MdRenderH(%d)$")
+    if self._details_prefix_width or (block_context and block_context.in_callout) then
+      md_highlights = require("md-render.display_utils").container_heading_styles(md_highlights)
+    end
     if self.text_scale and backend == "native" and rendered_text ~= "" then
       -- OSC 66 cannot preserve Neovim's tab/control-character display.
       if rendered_text:find "%c" then
@@ -3632,11 +3635,12 @@ function ContentBuilder:render_document(lines, opts)
     local prefix = "│ "
     local prefix_len = #prefix
     local indent_len = #base_indent
+    local body_col = indent_len + prefix_len
     local styled = {}
 
     for i = from_line + 1, to_line do
       local line_text = self.lines[i]
-      self.lines[i] = line_text:sub(1, indent_len) .. prefix .. line_text:sub(indent_len + 1)
+      self.lines[i] = base_indent .. prefix .. line_text:sub(indent_len + 1)
       local position = self.heading_positions[i]
       if position then position.col = position.col + prefix_len end
     end
@@ -3648,12 +3652,18 @@ function ContentBuilder:render_document(lines, opts)
           group.col = group.col + prefix_len
           if group.end_col >= 0 then group.end_col = group.end_col + prefix_len end
         end
-        table.insert(hl_info.groups, 1, {
-          col = indent_len,
-          end_col = indent_len + prefix_len,
-          hl = "MdRenderDetailsBar",
-        })
-        table.insert(hl_info.groups, { col = 0, end_col = -1, hl = "MdRenderDetailsBg", hl_eol = true })
+        local groups = hl_info.groups
+        table.insert(groups, 1, { col = indent_len, end_col = body_col, hl = "MdRenderDetailsBar" })
+        -- Headings use the outer frame. In the body the callout owns both
+        -- colors past the bar, even when it only sets a background.
+        local inner = groups[#groups]
+        if inner.hl_eol and not self.heading_lines[hl_info.line] then
+          inner.col = body_col
+          table.insert(groups, 1, { col = 0, end_col = body_col, hl = "MdRenderDetailsBg" })
+        else
+          if inner.hl_eol then table.remove(groups) end
+          table.insert(groups, { col = 0, end_col = -1, hl = "MdRenderDetailsBg", hl_eol = true })
+        end
       end
     end
 
@@ -3662,7 +3672,7 @@ function ContentBuilder:render_document(lines, opts)
         table.insert(self.highlights, {
           line = line_idx,
           groups = {
-            { col = indent_len, end_col = indent_len + prefix_len, hl = "MdRenderDetailsBar" },
+            { col = indent_len, end_col = body_col, hl = "MdRenderDetailsBar" },
             { col = 0, end_col = -1, hl = "MdRenderDetailsBg", hl_eol = true },
           },
         })
@@ -5186,6 +5196,7 @@ function ContentBuilder:render_document(lines, opts)
               raw_html = origin.html ~= nil,
               heading_level = html_heading_level or setext_rank,
               heading_source = html_heading_source,
+              in_callout = true,
               list_marker = list_bases[src_indices[src_idx]] ~= nil,
             }
           )
@@ -5681,6 +5692,7 @@ function ContentBuilder:render_document(lines, opts)
             text_width = math.max(1, text_width - vim.fn.strdisplaywidth "│ ")
           end
           local paragraph = paragraph_sources[src_indices[src_idx]]
+          local in_callout = current_alert_type ~= nil and line:match "^>" ~= nil
           local alert_type, fold_mod = self:add_markdown_line(
             line,
             indent,
@@ -5690,7 +5702,12 @@ function ContentBuilder:render_document(lines, opts)
             ref_links,
             footnote_map,
             paragraph,
-            { heading_level = setext_rank, list_marker = leaf_marker, quote_prefix = quote_prefix }
+            {
+              heading_level = setext_rank,
+              list_marker = leaf_marker,
+              quote_prefix = quote_prefix,
+              in_callout = in_callout,
+            }
           )
           self.text_scale = text_scale
           local lines_after = #self.lines
@@ -5751,7 +5768,7 @@ function ContentBuilder:render_document(lines, opts)
             end
 
             self:apply_alert_styling(lines_before, #self.lines, current_alert_type, true)
-          elseif current_alert_type and line:match "^>" then
+          elseif in_callout then
             self:apply_alert_styling(lines_before, lines_after, current_alert_type, false)
           else
             current_alert_type = nil

@@ -29,10 +29,24 @@ local tmpdir = vim.fn.tempname()
 vim.fn.mkdir(tmpdir, "p")
 
 --- Write `lines` to `path` the way another program would: without Neovim.
-local function write_outside(path, lines)
-  local f = assert(io.open(path, "w"))
+local function write_outside(path, lines, replace)
+  local old = vim.uv.fs_stat(path)
+  local target = replace and path .. ".tmp" or path
+  local f = assert(io.open(target, "w"))
   f:write(table.concat(lines, "\n") .. "\n")
   f:close()
+  -- :checktime compares timestamps, even for a replacement inode.
+  if old then assert(vim.uv.fs_utime(target, old.atime.sec, old.mtime.sec - 2)) end
+  if replace then assert(vim.uv.fs_rename(target, path)) end
+end
+
+-- Include stopped handles. A cancelled timer stays allocated until closed.
+local function open_handles(kind)
+  local count = 0
+  vim.uv.walk(function(handle)
+    if handle:get_type() == kind and not handle:is_closing() then count = count + 1 end
+  end)
+  return count
 end
 
 --- Open `lines` as a Markdown file in the current window.
@@ -86,8 +100,6 @@ for kind, open in pairs(openers) do
     open()
     assert_true(render_text():find("Before", 1, true) ~= nil, kind .. ": preview should show the source")
 
-    -- Neovim compares modification times; make sure the new one differs.
-    vim.wait(1100)
     write_outside(path, { "# Rewritten" })
     assert_true(wait_for_render "Rewritten", kind .. ": preview should show the rewritten file")
     assert_true(
@@ -100,12 +112,96 @@ for kind, open in pairs(openers) do
   end)
 end
 
+test("tab: follows the first write, saveas and atomic replacements", function()
+  local path, moved = tmpdir .. "/new.md", tmpdir .. "/moved.md"
+  vim.cmd.edit(path)
+  local src = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# First" })
+  preview.show_tab()
+  vim.cmd.write()
+  write_outside(path, { "# Created" })
+  assert_true(wait_for_render "Created", "first write should start watching the new file")
+
+  vim.api.nvim_buf_call(src, function()
+    vim.cmd.saveas(moved)
+  end)
+  write_outside(moved, { "# Replaced" }, true)
+  assert_true(wait_for_render "Replaced", "saveas should move the watch to the new path")
+  write_outside(moved, { "# Next edit" })
+  assert_true(wait_for_render "Next edit", "a replacement should not lose the next write")
+
+  close_preview()
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
+
+test("tab: assigning the first filename keeps the preview alive", function()
+  vim.cmd.enew()
+  local src, path = vim.api.nvim_get_current_buf(), tmpdir .. "/unnamed.md"
+  vim.bo[src].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Untitled" })
+  preview.auto_on()
+  local toggle = preview._toggle_sessions[src]
+  preview.toggle()
+  preview.show_tab()
+  local render = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_call(src, function()
+    vim.cmd.write(path)
+  end)
+  assert_true(vim.api.nvim_get_current_buf() == render, "naming the source should preserve the open preview")
+  assert_true(preview._toggle_sessions[src] == toggle, "the same source should keep its toggle session")
+  local events = vim.api.nvim_get_autocmds { group = preview._auto_augroup(src), buffer = src, event = "InsertLeave" }
+  assert_true(#events == 1, "the source should retain its auto transition")
+  write_outside(path, { "# Named" })
+  assert_true(wait_for_render "Named", "the preview should watch the newly assigned path")
+  vim.api.nvim_buf_delete(src, { force = true })
+  assert_true(not vim.api.nvim_buf_is_valid(render), "a later source wipe should still dispose the preview")
+  assert_true(preview._toggle_sessions[src] == nil, "a later source wipe should still drop the toggle session")
+end)
+
+test("float: closing after a burst releases timers and file watches", function()
+  local src, path = open_md_file("burst", { "# Before" })
+  local timers, watches = open_handles "timer", open_handles "fs_event"
+  preview.show()
+  for i = 1, 1000 do
+    vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Edit " .. i })
+  end
+  assert_true(wait_for_render "Edit 1000", "preview should show the last edit")
+  for i = 1, 5 do
+    write_outside(path, { "# Disk " .. i })
+    vim.wait(10)
+  end
+  vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Pending" })
+  close_preview()
+  assert_true(open_handles "timer" <= timers, "cancelled timers should be closed")
+  assert_true(open_handles "fs_event" == watches, "the file watch should be closed")
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
+
+test("source wipe releases the watch even when nested autocmds are suppressed", function()
+  local src = open_md_file("wipe", { "# Before" })
+  local watches = open_handles "fs_event"
+  preview.show_tab()
+  assert_true(open_handles "fs_event" > watches, "the open preview should watch its source")
+  vim.api.nvim_buf_delete(src, { force = true })
+  assert_true(open_handles "fs_event" == watches, "source wipe should close the watch")
+end)
+
+test("tab: respects local noautoread", function()
+  local src, path = open_md_file("noautoread", { "# Before" })
+  vim.bo[src].autoread = false
+  preview.show_tab()
+  write_outside(path, { "# External" })
+  vim.wait(600)
+  assert_true(vim.api.nvim_buf_get_lines(src, 0, 1, false)[1] == "# Before", "noautoread should keep the source")
+  close_preview()
+  vim.api.nvim_buf_delete(src, { force = true })
+end)
+
 test("float: leaves a source with unsaved changes alone", function()
   local src, path = open_md_file("float-modified", { "# Before" })
   vim.api.nvim_buf_set_lines(src, 0, -1, false, { "# Unsaved" })
   preview.show()
 
-  vim.wait(1100)
   write_outside(path, { "# Rewritten" })
   vim.wait(600)
   assert_true(

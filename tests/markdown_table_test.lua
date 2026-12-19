@@ -726,6 +726,21 @@ test("HTML cells recognize tags inside backticks but not inside attributes", fun
   end
 end)
 
+test("HTML tables stop at the remaining preview budget", function()
+  local html = { "<table>", '<tr><td>first<br>second<br><a href="doc">last</a></td></tr>', "</table>" }
+  for _, table_lines in ipairs { html, { table.concat(html) } } do
+    local source = vim.list_extend({ "before", "" }, table_lines)
+    vim.list_extend(source, { "", "after", "", "[^n]: hidden" })
+    local full = build(source)
+    for n = 3, 5 do
+      local limited = build(source, { max_lines = n })
+      eq(limited.lines, vim.list_extend(vim.list_slice(full.lines, 1, n), { "... (truncated)" }), "exact prefix")
+      eq(limited.source_line_map[n + 1], 3, "the notice remains with the table opener")
+      eq(#limited.link_metadata, n == 5 and 1 or 0, "only visible links")
+    end
+  end
+end)
+
 test("tables preserve complete headers, cells and glyphs at every width", function()
   local source = {
     "| ID | CPU | 很長的欄位說明與完整表頭 |",

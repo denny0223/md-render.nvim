@@ -4,6 +4,7 @@
 
 ---@class MdRender.MarkdownTable.ParsedCell
 ---@field text string rendered text (inline markdown processed)
+---@field segments? {text: string, byte_start: integer}[] lines ending at br tags, in rendered byte coordinates
 ---@field highlights MdRender.Markdown.Highlight[] highlights from markdown.render()
 ---@field links MdRender.Markdown.Link[] links from markdown.render()
 
@@ -132,17 +133,22 @@ function MarkdownTable.parse_header(header, separator, in_paragraph, cell_text, 
   return cells, alignments
 end
 
+-- A leading combining mark attaches to the space after the cell border.
+local function cell_text_width(text)
+  return vim.api.nvim_strwidth(" " .. text) - 1
+end
+
 --- Wrap at ordinary word boundaries, then at complete glyphs for long tokens.
 --- Kinsoku groups may exceed the target width; layout reserves space for them.
 ---@param text string
 ---@param max_display_width integer
 ---@return {text: string, byte_start: integer}[]
-local function wrap_cell_text(text, max_display_width)
-  if vim.api.nvim_strwidth(text) <= max_display_width then return { { text = text, byte_start = 0 } } end
+local function wrap_segment(text, max_display_width)
+  if cell_text_width(text) <= max_display_width then return { { text = text, byte_start = 0 } } end
   local lines, starts = wrap_mod.wrap_words(text, max_display_width)
   local result = {}
   for i, line in ipairs(lines) do
-    if vim.api.nvim_strwidth(line) <= max_display_width then
+    if cell_text_width(line) <= max_display_width then
       table.insert(result, { text = line, byte_start = starts[i] })
     else
       local groups, pending_open = {}, ""
@@ -160,7 +166,7 @@ local function wrap_cell_text(text, max_display_width)
       if pending_open ~= "" then groups[#groups > 0 and #groups or 1] = (groups[#groups] or "") .. pending_open end
       local current, offset, current_start = "", 0, 0
       for _, group in ipairs(groups) do
-        if current ~= "" and vim.api.nvim_strwidth(current .. group) > max_display_width then
+        if current ~= "" and cell_text_width(current .. group) > max_display_width then
           table.insert(result, { text = current, byte_start = starts[i] + current_start })
           current, current_start = "", offset
         end
@@ -173,6 +179,55 @@ local function wrap_cell_text(text, max_display_width)
   return result
 end
 
+--- Trim after entity and comment processing, keeping literal code spaces.
+local function cell_segments(text, breaks, highlights)
+  if #breaks == 0 then return end
+  local code_edges = {}
+  for _, hl in ipairs(highlights) do
+    if hl.hl == "MdRenderInlineCode" then
+      code_edges[hl.col], code_edges[hl.end_col] = true, true
+    end
+  end
+  local segments, start = {}, 0
+  for i = 1, #breaks + 1 do
+    local boundary = breaks[i]
+    local last = boundary and boundary.col or #text
+    while i > 1 and start < last and not code_edges[start] and text:sub(start + 1, start + 1):find "[ \t]" do
+      start = start + 1
+    end
+    while boundary and last > start and not code_edges[last] and text:sub(last, last):find "[ \t]" do
+      last = last - 1
+    end
+    -- A trailing br finishes the current line without starting another empty one.
+    if boundary or start < last then
+      segments[#segments + 1] = { text = text:sub(start + 1, last), byte_start = start }
+    end
+    if boundary then start = boundary.col + 1 end
+  end
+  return segments
+end
+
+local function wrap_cell(cell, width)
+  if not cell.segments then return wrap_segment(cell.text, width) end
+  local rows = {}
+  for _, segment in ipairs(cell.segments) do
+    for _, row in ipairs(wrap_segment(segment.text, width)) do
+      row.byte_start = row.byte_start + segment.byte_start
+      rows[#rows + 1] = row
+    end
+  end
+  return rows
+end
+
+local function cell_width(cell)
+  if not cell.segments then return cell_text_width(cell.text) end
+  local width = 0
+  for _, segment in ipairs(cell.segments) do
+    width = math.max(width, cell_text_width(segment.text))
+  end
+  return width
+end
+
 --- Pad text to a given display width according to alignment
 ---@param text string
 ---@param width integer target display width
@@ -180,7 +235,7 @@ end
 ---@return string padded text
 ---@return integer left_pad number of spaces added on the left
 local function pad_cell(text, width, align)
-  local text_width = vim.api.nvim_strwidth(text)
+  local text_width = cell_text_width(text)
   local total_pad = width - text_width
   if total_pad <= 0 then return text, 0 end
   if align == "right" then
@@ -217,11 +272,17 @@ function MarkdownTable.parse(lines, repo_base_url, autolinks, ref_links, raw_htm
 
   local markdown = require "md-render.markdown"
   -- Choose the first cell in Markdown order before wrapping can put a later cell's marker above it.
-  local context = { raw_html = raw_html, seen_footnotes = footnote_map and next(footnote_map) and {} }
+  local context =
+    { table_cell = true, raw_html = raw_html, seen_footnotes = footnote_map and next(footnote_map) and {} }
   local function process_cell(text)
-    local rendered, highlights, links =
+    local rendered, highlights, links, _, _, _, _, _, breaks =
       markdown.render(text, repo_base_url, autolinks, ref_links, footnote_map, true, context)
-    return { text = rendered, highlights = highlights, links = links }
+    return {
+      text = rendered,
+      highlights = highlights,
+      links = links,
+      segments = cell_segments(rendered, breaks, highlights),
+    }
   end
 
   -- Process header cells
@@ -259,9 +320,9 @@ function MarkdownTable.parse(lines, repo_base_url, autolinks, ref_links, raw_htm
   -- Calculate column widths (display width)
   local col_widths = {}
   for col = 1, #alignments do
-    local w = vim.api.nvim_strwidth(headers[col].text)
+    local w = cell_width(headers[col])
     for _, row in ipairs(rows) do
-      if row[col] then w = math.max(w, vim.api.nvim_strwidth(row[col].text)) end
+      if row[col] then w = math.max(w, cell_width(row[col])) end
     end
     col_widths[col] = w
   end
@@ -269,7 +330,7 @@ function MarkdownTable.parse(lines, repo_base_url, autolinks, ref_links, raw_htm
   -- Detect empty header (all cells are blank) — used by HTML table conversion
   local empty_header = true
   for _, h in ipairs(headers) do
-    if h.text:match "%S" then
+    if h.segments or h.text:match "%S" then
       empty_header = false
       break
     end
@@ -478,8 +539,8 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
       local floor = math.min(4, math.max(1, width))
       if width > floor then
         local function measure(cell)
-          for _, part in ipairs(wrap_cell_text(cell.text, 2)) do
-            floor = math.max(floor, vim.api.nvim_strwidth(part.text))
+          for _, part in ipairs(wrap_cell(cell, 2)) do
+            floor = math.max(floor, cell_text_width(part.text))
           end
         end
         measure(parsed_table.headers[col])
@@ -533,7 +594,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
     local max_wrap_lines = 1
     for col = 1, num_cols do
       local cell = cells[col]
-      local wraps = wrap_cell_text(cell.text, col_widths[col])
+      local wraps = wrap_cell(cell, col_widths[col])
       wrapped_cells[col] = wraps
       max_wrap_lines = math.max(max_wrap_lines, #wraps)
     end
@@ -567,7 +628,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
         local kept_byte_len = #display_text
 
         -- Distribute highlights for this wrapped line
-        if wrap then
+        if kept_byte_len > 0 then
           local wrap_byte_end = wrap_byte_start + kept_byte_len
           for _, hl in ipairs(cell.highlights) do
             if hl.end_col > wrap_byte_start and hl.col < wrap_byte_end then
@@ -600,7 +661,7 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
         end
 
         -- Add header Bold highlight
-        if is_header and wrap then
+        if is_header and kept_byte_len > 0 then
           table.insert(hls, {
             col = cell_start,
             end_col = cell_start + #display_text,

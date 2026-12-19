@@ -690,6 +690,7 @@ end
 
 --- Add a table block with highlights and links
 ---@param self MdRender.ContentBuilder
+---@param layout? { max_rows: integer }
 ---@param table_lines string[]
 ---@param indent string
 ---@param max_width integer
@@ -704,7 +705,9 @@ end
 ---@param ref_links? table<string, string> normalized document labels to URLs
 ---@param raw_html? boolean
 ---@param footnote_map? table<string, integer>
-function ContentBuilder:add_table(
+local function add_table_lines(
+  self,
+  layout,
   table_lines,
   indent,
   max_width,
@@ -734,7 +737,11 @@ function ContentBuilder:add_table(
     end
     return
   end
-  add_parsed_table(self, parsed, indent, max_width, buf_dir, per_row_source)
+  add_parsed_table(self, parsed, indent, max_width, buf_dir, per_row_source, layout)
+end
+
+function ContentBuilder:add_table(...)
+  add_table_lines(self, nil, ...)
 end
 
 --- Emit an image/video header line (icon + display name) with wrapping.
@@ -4927,84 +4934,57 @@ function ContentBuilder:render_document(lines, opts)
             and (origin.html_table_delta or table_depth_change(line))
           or 0
         html_table_depth = html_table_depth + delta
-        if html_table_depth <= 0 then
-          in_html_table = false
-          -- Convert HTML table to pipe-table lines and render
-          local pipe_lines = html_table_to_pipe(html_table_lines)
-          if #pipe_lines >= 2 then
-            if lines_shown > 0 and not prev_rendered_blank then
-              self:add_line(indent)
-              lines_shown = lines_shown + 1
-            end
-            local tbl_lines_before = #self.lines
-            -- Converted HTML rows all belong to the original table opener.
-            local saved_src_line = self._current_source_line
-            if html_table_src_idx then self._current_source_line = html_table_src_idx + source_line_offset end
-            self:add_table(
-              pipe_lines,
-              indent,
-              math.max(1, table_width),
-              repo_base_url,
-              autolinks,
-              buf_dir,
-              nil,
-              ref_links,
-              true
-            )
-            self._current_source_line = saved_src_line
-            local tbl_lines_added = #self.lines - tbl_lines_before
-            lines_shown = lines_shown + tbl_lines_added
-            if in_details and details_summary_rendered and not skip_details_body then
-              apply_details_body_prefix(tbl_lines_before, #self.lines)
-            end
-            prev_rendered_blank = false
-          end
-          if #pipe_lines < 2 then release_html_table() end
-          html_table_lines = {}
-          html_table_sources = {}
-          html_table_src_idx = nil
-        end
-        goto continue
-      end
-
-      if display_html and html_opening(line, "table") then
+      elseif display_html and html_opening(line, "table") then
         in_html_table = true
         html_table_depth = origin.html_table_delta or table_depth_change(line)
         html_table_lines = { line }
         html_table_sources = { src_indices[src_idx] }
         html_table_owner = origin.html
         html_table_src_idx = src_indices[src_idx]
-        -- Check if </table> is on the same line
-        if html_table_depth <= 0 then
-          -- will be handled on next iteration; re-process
-          in_html_table = false
-          local pipe_lines = html_table_to_pipe(html_table_lines)
-          if #pipe_lines >= 2 then
-            if lines_shown > 0 and not prev_rendered_blank then
-              self:add_line(indent)
-              lines_shown = lines_shown + 1
-            end
-            local tbl_lines_before = #self.lines
-            self:add_table(
-              pipe_lines,
-              indent,
-              math.max(1, table_width),
-              repo_base_url,
-              autolinks,
-              buf_dir,
-              nil,
-              ref_links,
-              true
-            )
-            lines_shown = lines_shown + (#self.lines - tbl_lines_before)
-            if in_details and details_summary_rendered and not skip_details_body then
-              apply_details_body_prefix(tbl_lines_before, #self.lines)
-            end
+      end
+      if in_html_table then
+        if html_table_depth > 0 then goto continue end
+        local pipe_lines = html_table_to_pipe(html_table_lines)
+        if #pipe_lines < 2 then
+          release_html_table()
+          goto continue
+        end
+        if lines_shown > 0 and not prev_rendered_blank and lines_shown < max_lines then
+          self:add_line(indent)
+          lines_shown = lines_shown + 1
+        end
+        if lines_shown < max_lines then
+          local before = #self.lines
+          -- Converted HTML rows all belong to the original table opener.
+          local saved_src_line = self._current_source_line
+          self._current_source_line = html_table_src_idx + source_line_offset
+          add_table_lines(
+            self,
+            { max_rows = max_lines - lines_shown },
+            pipe_lines,
+            indent,
+            math.max(1, table_width),
+            repo_base_url,
+            autolinks,
+            buf_dir,
+            nil,
+            ref_links,
+            true
+          )
+          self._current_source_line = saved_src_line
+          lines_shown = lines_shown + #self.lines - before
+          if in_details and details_summary_rendered and not skip_details_body then
+            apply_details_body_prefix(before, #self.lines)
           end
-          if #pipe_lines < 2 then release_html_table() end
-          html_table_lines = {}
-          html_table_sources = {}
-          html_table_src_idx = nil
+          prev_rendered_blank = false
+        end
+        in_html_table, html_table_lines, html_table_sources, html_table_owner = false, {}, {}, nil
+        html_table_src_idx = nil
+        if lines_shown >= max_lines then
+          self:set_source_line(self.source_line_map[#self.lines] or self._current_source_line)
+          self:add_line(indent .. "... (truncated)", { { col = 0, end_col = -1, hl = "Comment" } })
+          truncated = true
+          break
         end
         goto continue
       end

@@ -279,7 +279,7 @@ with_split({
   "",
   "> 說明 | 圖",
   "> --- | ---",
-  "> [中文指南][doc] | ![橘圖](" .. png .. ")",
+  "> 前言<br>[中文指南][doc] | ![橘圖](" .. png .. ")",
   ">",
   "> 結語",
   "",
@@ -295,6 +295,7 @@ with_split({
   local p = c.image_placements[1]
   eq(p.path, png, "resolved image")
   local link = assert(c.link_metadata[1])
+  eq({ p.label_rows, link.line }, { 2, p.line - 1 }, "link below the break precedes the image")
   local line = c.lines[link.line + 1]
   eq(line:sub(link.col_start + 1, link.col_end), "中文指南", "CJK link starts after both container borders")
   local divider = assert(line:match "^│ │ │ .-()│", "details, quote and table each have a border")

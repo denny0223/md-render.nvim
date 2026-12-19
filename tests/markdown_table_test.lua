@@ -478,6 +478,8 @@ test("a repeated footnote returns to its first cell in Markdown order at any wid
     assert(content.lines[row]:find("END¹", 1, true), "backlink returns to the authored first cell")
     if width == 20 then eq(content.source_line_map[row - 1], 3, "first cell wraps below the second cell's marker") end
   end
+  source[3] = "| A<br>END[^n] | B[^n] |"
+  eq(build(source).footnote_anchors["footnote-ref-n"], 3, "the first reference is below a break in the left cell")
 end)
 
 test("literal markers in table cells do not claim a footnote backlink", function()
@@ -574,6 +576,156 @@ test("earlier table ownership rejects multiline cell definitions", function()
   end
 end)
 
+test("a br ends the current cell line without adding a final empty line", function()
+  local content = build {
+    "| **a<br>b** | n |",
+    "| --- | --- |",
+    "| x<br> | 1 |",
+    "| <br>y | 2 |",
+    "| z<br/><BR /> | 3 |",
+    '| a <br title="x>y">  </br>b | 4 |',
+  }
+  eq(content.lines, {
+    "│ a │ n │",
+    "│ b │   │",
+    "│───│───│",
+    "│ x │ 1 │",
+    "│   │ 2 │",
+    "│ y │   │",
+    "│───│───│",
+    "│ z │ 3 │",
+    "│   │   │",
+    "│───│───│",
+    "│ a │ 4 │",
+    "│   │   │",
+    "│ b │   │",
+  }, "only multiline rows get a separator")
+  eq(content.source_line_map, { 1, 1, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6 }, "breaks do not advance the source")
+  eq(
+    build({ "| <br> |", "| --- |", "| x |" }).lines,
+    { "│   │", "│───│", "│ x │" },
+    "explicit blank header"
+  )
+end)
+
+test("only source HTML breaks a Markdown cell", function()
+  for _, case in ipairs {
+    { "`x<br>y`", { "x<br>y" } },
+    { "``a ` <br> b``", { "a ` <br> b" } },
+    { [[x\<br>y]], { "x<br>y" } },
+    { [[x\\<br>y]], { "x\\", "y" } },
+    { [[x\`a<br>b`]], { "x`a", "b`" } },
+    { "x&lt;br&gt;<!--<br>-->y", { "x<br>y" } },
+    { "x<br><!-- -->\ry", { "x", "y" } },
+    { "https://a.b<br>https://c.d", { "https://a.b", "https://c.d" }, { "https://a.b", "https://c.d" } },
+    { "x<br> <!--hidden--> [ y](doc)<br>&#32;", { "x", "y" }, { "doc" } },
+    { "x<br>`  y  `", { "x", " y" } },
+    { "x<bravo>y<br / >", { "x<bravo>y<br / >" } },
+    { "x[<br](doc)>y<br>z", { "x<br>y", "z" }, { "doc" } },
+    { "[docs](<br>)<br>[a](x<br>y)", { "docs", "a" }, { "br", "x<br>y" } },
+    { "![a<br>b](x.png)", { "ab" }, { "x.png" } },
+    { "![x<textarea>](x.png)<br>y", { "x", "y" }, { "x.png" } },
+    { "<pre>x<br>y</pre>", { "<pre>x", "y</pre>" } },
+    { "<code>x<br>y</code>", { "x", "y" } },
+    { "[[a <br>b]]", { "[[a", "b]]" } },
+    { "![[a<br>b.png]]", { "![[a", "b.png]]" } },
+    {
+      "[[note\\|甲<br>乙]]",
+      { "甲", "乙" },
+      { "obsidian://advanced-uri?filepath=note", "obsidian://advanced-uri?filepath=note" },
+    },
+    { "a<br>\rb<br>　c<br>&nbsp;", { "a", "b", "　c", "\u{a0}" } },
+  } do
+    local content = build { "| a |", "| --- |", "| " .. case[1] .. " |" }
+    local rows, urls = {}, {}
+    for i = 3, #content.lines do
+      rows[#rows + 1] = content.lines[i]:match "^│ (.-) *│$"
+    end
+    for _, link in ipairs(content.link_metadata) do
+      urls[#urls + 1] = link.url
+    end
+    eq(rows, case[2], case[1])
+    eq(urls, case[3] or {}, "link targets in " .. case[1])
+  end
+end)
+
+test("text-only elements keep literal br tags until their own closing tag", function()
+  for _, name in ipairs { "textarea", "title", "script", "style", "iframe", "noembed", "noframes", "xmp" } do
+    local literal = "<" .. name .. ' class="x">a<br>b</' .. name:upper() .. ">"
+    local cell = literal .. "<br>c"
+    local pipe = build { "| h |", "| --- |", "| " .. cell .. " |" }
+    local html = build { "<table>", "<tr><td>" .. cell .. "</td></tr>", "</table>" }
+    local expected = { "│ " .. literal .. " │", "│ c" .. string.rep(" ", #literal) .. "│" }
+    eq(vim.list_slice(pipe.lines, 3), expected, "Markdown " .. name)
+    eq(html.lines, expected, "HTML " .. name)
+  end
+end)
+
+test("a leading combining mark after br attaches to the cell padding", function()
+  for _, align in ipairs { "---", ":---:", "---:" } do
+    local content = build { "| a | n |", "|" .. align .. "|---|", "| x<br>&#769;y | 1 |", "| e&#769; | 2 |" }
+    eq(content.lines[4], "│ \u{301}y │   │", "the accent takes no extra column")
+    for _, line in ipairs(content.lines) do
+      eq(vim.fn.strdisplaywidth(line), vim.fn.strdisplaywidth(content.lines[1]), "aligned borders")
+    end
+  end
+end)
+
+test("br markers do not count as source whitespace at math delimiters", function()
+  local content = build { "| a |", "| --- |", "| $x<br>$ |", "| $<br>y$ |", "| $z<br>w$ |", "| $ x<br>y $ |" }
+  local math_text = {}
+  for _, group in ipairs(content.highlights) do
+    for _, h in ipairs(group.groups) do
+      if h.hl == "MdRenderMath" then
+        math_text[#math_text + 1] = content.lines[group.line + 1]:sub(h.col + 1, h.end_col)
+      end
+    end
+  end
+  eq(math_text, { "x", "y", "z", "w" }, "only visible formula fragments are highlighted")
+  eq(vim.list_slice(content.lines, #content.lines - 1), { "│ $ x │", "│ y $ │" }, "literal dollars")
+end)
+
+test("wrapped links and emphasis span breaks without marking the empty line", function()
+  local content = build({
+    "| a |",
+    "| ---: |",
+    "| **[甲乙丙<br><br>丁戊][ref]** |",
+    "",
+    "[ref]: /guide",
+  }, { table_max_width = 8 })
+  local labels, bold = {}, {}
+  for _, link in ipairs(content.link_metadata) do
+    eq(link.url, "/guide", "reference target")
+    labels[link.line] = content.lines[link.line + 1]:sub(link.col_start + 1, link.col_end)
+  end
+  for _, group in ipairs(content.highlights) do
+    for _, h in ipairs(group.groups) do
+      if h.hl == "Bold" and group.line >= 2 then
+        bold[group.line] = content.lines[group.line + 1]:sub(h.col + 1, h.end_col)
+      end
+    end
+  end
+  eq(labels, { [2] = "甲乙", [3] = "丙", [5] = "丁戊" }, "byte ranges after each soft or hard break")
+  eq(bold, labels, "bold covers each nonempty fragment")
+end)
+
+test("HTML cells recognize tags inside backticks but not inside attributes", function()
+  local html = {
+    "<table>",
+    '<tr><td><a href="x<br>y">`a<br><!--hidden--> b`</a><br>&NewLine;</td></tr>',
+    "</table>",
+  }
+  for _, source in ipairs { html, { table.concat(html) } } do
+    local content = build(source)
+    eq(content.lines, { "│ `a │", "│ b` │" }, "raw HTML has no Markdown code spans")
+    eq(content.source_line_map, { 1, 1 }, "both rows belong to the opener")
+    eq(#content.link_metadata, 2, "both fragments remain clickable")
+    for _, link in ipairs(content.link_metadata) do
+      eq(link.url, "x<br>y", "href is literal")
+    end
+  end
+end)
+
 test("tables preserve complete headers, cells and glyphs at every width", function()
   local source = {
     "| ID | CPU | 很長的欄位說明與完整表頭 |",
@@ -614,7 +766,7 @@ test("a row limit retains full-table widths without laying out hidden cells", fu
     "| ID | Status |",
     "| --- | --- |",
     "| 1 | [read the migration guide](/guide)[^n] |",
-    "| longest-id | 漢。。。。。。 |",
+    "| longest-id<br>id | 漢。。。。。。 |",
   }
   for _, width in ipairs { 14, 80 } do
     local parsed = assert(Table.parse(source, nil, nil, nil, nil, { n = 1 }))
@@ -622,8 +774,9 @@ test("a row limit retains full-table widths without laying out hidden cells", fu
     eq(vim.api.nvim_strwidth(full[1][1]), width == 14 and 25 or 42, "the hidden row contributes to column widths")
     local hidden_start = vim.fn.index(full[5], 3) + 1
     assert(hidden_start > 3, "the hidden row follows the linked body row")
-    -- Sizing may read this cell's text, but emitting its highlights or links would exceed the budget.
-    parsed.rows[2][1] = setmetatable({ text = parsed.rows[2][1].text }, {
+    -- Sizing may read the text and its segments, but not the hidden highlights or links.
+    local hidden = parsed.rows[2][1]
+    parsed.rows[2][1] = setmetatable({ text = hidden.text, segments = hidden.segments }, {
       __index = function(_, key)
         error("laid out hidden " .. key)
       end,
@@ -645,10 +798,17 @@ test("a truncated image row exposes a placement only when it fits", function()
   end
   image._test_cell_size = { cell_w = 1, cell_h = 1 }
   local ok, err = pcall(function()
-    local parsed = assert(Table.parse { "| Media |", "| --- |", "| ![img](test_4x4.png) |", "| next |" })
+    local parsed = assert(Table.parse {
+      "| Media | Text |",
+      "| --- | --- |",
+      "| ![img](test_4x4.png) | 一<br>[手冊](doc) |",
+      "| next | row |",
+    })
     local dir = vim.fn.getcwd() .. "/tests/fixtures"
     local full = { Table.render(parsed, "", 24, dir) }
     local placement = assert(full[4][1])
+    eq({ placement.label_rows, placement.line_offset }, { 2, 4 }, "image follows the entire label row")
+    eq(full[3][4][1].url, "doc", "link next to the image survives")
     local last = placement.line_offset + placement.rows
     for _, limit in ipairs { last - 1, last } do
       local limited = { Table.render(parsed, "", 24, dir, limit) }

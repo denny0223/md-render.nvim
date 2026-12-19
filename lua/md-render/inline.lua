@@ -707,6 +707,56 @@ function M.hard_breaks(text, ref_links, source_label, bare_url)
   return scan(text, ref_links, nil, source_label, bare_url).hard_breaks
 end
 
+-- HTML raw text and RCDATA contain no child tags. In particular, pre and code
+-- still allow real br elements even though pre can open a Markdown HTML block.
+local TEXT_ELEMENTS = {
+  script = true,
+  style = true,
+  textarea = true,
+  title = true,
+  iframe = true,
+  noembed = true,
+  noframes = true,
+  xmp = true,
+}
+
+--- Keep breaks inside link labels, but never in destinations or image descriptions.
+--- Raw HTML cells have no Markdown label resolver or Markdown escapes.
+function M.table_breaks(text, ref_links, source_label)
+  local ranges = {}
+  if not text:find "</?[bB][rR][%s/>]" then return ranges end
+  local text_element
+  local function visit(first, last, token)
+    local name, closing = M.html_name(token)
+    if text_element then
+      if closing and name == text_element then text_element = nil end
+    elseif name == "br" then
+      ranges[#ranges + 1] = { start = first, finish = last }
+    elseif not closing and TEXT_ELEMENTS[name] then
+      text_element = name
+    end
+  end
+  if not source_label then
+    for first, last, token in M.html_tags(text) do
+      visit(first, last, token)
+    end
+    return ranges
+  end
+  local parsed = scan(text, ref_links, nil, source_label)
+  local i = 1
+  for _, range in ipairs(parsed.standard_ranges) do
+    if range.html then
+      while parsed.images[i] and parsed.images[i].finish < range.start do
+        i = i + 1
+      end
+      if not parsed.images[i] or parsed.images[i].start > range.start then
+        visit(range.start, range.finish, text:sub(range.start, range.finish))
+      end
+    end
+  end
+  return ranges
+end
+
 --- Source-literal autolinks follow the shared escape, code, comment and link precedence.
 function M.autolinks(text, ref_links, source_label)
   if not text:find("<", 1, true) and not text:find("www.", 1, true) then return {} end

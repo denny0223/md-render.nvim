@@ -259,8 +259,9 @@ end
 
 --- Code/HTML may style an alias, but cannot become an extension destination.
 --- A resolved link/autolink anywhere in the label retains its own target.
-local function extension_owned(inner, standard_spans, code_spans, autolink_spans)
+local function extension_owned(inner, standard_spans, code_spans, autolink_spans, hard_break_spans)
   local target = inner:match "^[^|]*"
+  if hard_break_spans and hard_break_spans.html and contains_token(target, hard_break_spans) then return true end
   if contains_token(target, code_spans) or contains_token(inner, autolink_spans) then return true end
   for _, span in ipairs(standard_spans) do
     if (span.link and inner:find(span.placeholder, 1, true)) or target:find(span.placeholder, 1, true) then
@@ -344,16 +345,21 @@ end
 --- Preserve source breaks through inline parsing without changing whitespace
 --- boundaries. Tabs protect the token from display-space collapse; source
 --- restoration retains reference-label spelling and source-row accounting.
-local function protect_hard_breaks(text, source, ref_links, source_label, bare_url, sources)
-  local ranges = inline.hard_breaks(text, ref_links, source_label, bare_url)
-  if #ranges == 0 then return text, {} end
+local function protect_hard_breaks(text, source, spans, sources, ref_links, source_label, bare_url)
+  local ranges = spans.html and inline.table_breaks(text, ref_links, source_label)
+    or inline.hard_breaks(text, ref_links, source_label, bare_url)
+  if #ranges == 0 then return text end
   local prefix = inline.token_prefix(source .. character_references.decode(source) .. text, 0xF100A)
-  local spans, parts, pos, source_line = {}, {}, 1, 1
+  -- A soft break exposed by removing a comment can consume a trailing horizontal tab.
+  local suffix = spans.html and "\u{F100B}\v" or "\u{F100B}\t"
+  local parts, pos, source_line = {}, 1, 1
   local edits = sources and {}
   for _, range in ipairs(ranges) do
-    local _, rows = source_label(text:sub(pos, range.finish)):gsub("\n", "")
-    source_line = source_line + rows
-    local placeholder = "\t" .. prefix .. (#spans + 1) .. "\u{F100B}\t"
+    if not spans.html then
+      local _, rows = source_label(text:sub(pos, range.finish)):gsub("\n", "")
+      source_line = source_line + rows
+    end
+    local placeholder = "\t" .. prefix .. (#spans + 1) .. suffix
     spans[#spans + 1] = {
       placeholder = placeholder,
       raw = text:sub(range.start, range.finish),
@@ -374,7 +380,7 @@ local function protect_hard_breaks(text, source, ref_links, source_label, bare_u
   end
   parts[#parts + 1] = text:sub(pos)
   if sources then sources:replace(edits) end
-  return table.concat(parts), spans
+  return table.concat(parts)
 end
 
 local pad_icon = icons.pad_icon
@@ -528,7 +534,10 @@ local function process_wikilinks(
   while i <= #text do
     if text:sub(i, i + 1) == "[[" then
       local close = text:find("]]", i + 2, true)
-      if close and extension_owned(text:sub(i + 2, close - 1), standard_spans, code_spans, autolink_spans) then
+      if
+        close
+        and extension_owned(text:sub(i + 2, close - 1), standard_spans, code_spans, autolink_spans, hard_break_spans)
+      then
         close = nil
       end
       if close then
@@ -642,7 +651,10 @@ local function process_embeds(
   while i <= #text do
     if text:sub(i, i + 2) == "![[" then
       local close = text:find("]]", i + 3, true)
-      if close and extension_owned(text:sub(i + 3, close - 1), standard_spans, code_spans, autolink_spans) then
+      if
+        close
+        and extension_owned(text:sub(i + 3, close - 1), standard_spans, code_spans, autolink_spans, hard_break_spans)
+      then
         close = nil
       end
       if close then
@@ -1794,8 +1806,9 @@ end
 ---@param text string
 ---@param highlights MdRender.Markdown.Highlight[]
 ---@param links MdRender.Markdown.Link[]
+---@param breaks table
 ---@return string processed
-local function process_inline_math(text, highlights, links)
+local function process_inline_math(text, highlights, links, breaks)
   local dollar_ranges = highlights._math_dollars
   highlights._math_dollars = nil
   local first = text:find("$", 1, true)
@@ -1805,6 +1818,15 @@ local function process_inline_math(text, highlights, links)
     -- A URL may since have taken ownership of the whole range.
     if range.end_col == range.col + 1 then cannot_close[range.col + 1] = true end
   end
+  -- The tabs delimiting protected br tokens are not source whitespace next to a dollar.
+  local break_edges = {}
+  if breaks.html and #breaks > 0 then
+    for pos, token, index in text:gmatch("()" .. indexed_token_pattern(breaks)) do
+      if token_span(breaks, token, index) then
+        break_edges[pos], break_edges[pos + #token - 1] = true, true
+      end
+    end
+  end
   local hl_count, link_count = #highlights, #links
   local parts, removals, start = {}, {}, 1
   while first do
@@ -1813,8 +1835,8 @@ local function process_inline_math(text, highlights, links)
     if
       last > first + 1
       and not cannot_close[last]
-      and not text:sub(first + 1, first + 1):match "%s"
-      and not text:sub(last - 1, last - 1):match "%s"
+      and (break_edges[first + 1] or not text:sub(first + 1, first + 1):match "%s")
+      and (break_edges[last - 1] or not text:sub(last - 1, last - 1):match "%s")
     then
       local col = first - 1 - #removals
       parts[#parts + 1] = text:sub(start, first - 1)
@@ -1900,7 +1922,7 @@ end
 
 --- Apply supported HTML display semantics without activating Markdown syntax.
 --- Physical source breaks survive tag removal, including multiline attributes.
-function Markdown.render_html(text, semantic, literal_ranges, sources)
+function Markdown.render_html(text, semantic, literal_ranges, sources, cell_breaks)
   local removals
   text, removals = character_references.normalize_nul(text, sources)
   literal_ranges = adjust_literal_ranges(literal_ranges, removals)
@@ -1910,6 +1932,7 @@ function Markdown.render_html(text, semantic, literal_ranges, sources)
   highlights._source_map = sources
   local nested_html
   text, nested_html = protect_html_nesting(text, highlights, links, true, nil, literal_ranges)
+  if cell_breaks then text = protect_hard_breaks(text, source, cell_breaks, sources) end
   local entities
   -- Hidden literal bytes must also be excluded from the entity token namespace.
   text, entities = protect_entities(text, source, true, sources)
@@ -2028,7 +2051,7 @@ end
 ---@param ref_links? table<string, string> Optional reference link definitions (normalized label -> URL)
 ---@param footnote_map? table<string, integer>
 ---@param inline_only? boolean Leave block markers literal in cells, captions and other inline contexts
----@param block_context? {heading_level?: integer, list_marker?: boolean, raw_html?: boolean, quote_prefix?: string, seen_footnotes?: table<string, boolean>} accepted block syntax and footnote labels seen in Markdown order
+---@param block_context? {heading_level?: integer, list_marker?: boolean, raw_html?: boolean, table_cell?: boolean, quote_prefix?: string, seen_footnotes?: table<string, boolean>} accepted block syntax and footnote labels seen in Markdown order
 ---@param track_sources? boolean retain physical source row origins for joined paragraphs
 ---@return string rendered_text The rendered plain text
 ---@return MdRender.Markdown.Highlight[] highlights
@@ -2060,7 +2083,7 @@ Markdown.render = function(
   local rendered_text = text
   local highlights = {}
   local links = {}
-  local hard_break_spans = {}
+  local hard_break_spans = { html = block_context and block_context.table_cell }
   local sources
 
   local function finish(special_type, list_marker, alert_type, fold_mod, heading_content)
@@ -2273,7 +2296,8 @@ Markdown.render = function(
   local decode_url, source_label
 
   if raw_html then
-    rendered_text, highlights, links = Markdown.render_html(rendered_text, semantic, literal_ranges, sources)
+    rendered_text, highlights, links =
+      Markdown.render_html(rendered_text, semantic, literal_ranges, sources, hard_break_spans.html and hard_break_spans)
     highlights._source_map = sources
     rendered_text = rendered_text:gsub("\n", " ")
     goto finalize
@@ -2307,14 +2331,14 @@ Markdown.render = function(
     end,
     sources
   )
-  rendered_text, hard_break_spans = protect_hard_breaks(rendered_text, text, ref_links, function(label)
+  rendered_text = protect_hard_breaks(rendered_text, text, hard_break_spans, sources, ref_links, function(label)
     return restore_source(
       restore_source(restore_source(restore_source(label, emphasis_spans), autolink_spans), code_spans),
       invalid_destinations
     )
   end, function(pos)
     return bare_autolink(rendered_text, pos, {}, code_spans, autolink_spans, emphasis_spans)
-  end, sources)
+  end)
   rendered_text, entity_spans = protect_entities(rendered_text, text, nil, sources)
   rendered_text, comment_spans = protect_comments(rendered_text, text, sources)
   rendered_text, literal_spans, has_dollars = protect_inline_literals(rendered_text, text, true, sources)
@@ -2410,7 +2434,7 @@ Markdown.render = function(
   rendered_text = process_tags(rendered_text, highlights)
   rendered_text = restore_emphasis(rendered_text, emphasis_spans, emphasis_pairs, highlights, links)
   rendered_text = process_paired_markers(rendered_text, "==([^=]+)==", "MdRenderHighlight", 2, highlights, links)
-  rendered_text = process_inline_math(rendered_text, highlights, links)
+  rendered_text = process_inline_math(rendered_text, highlights, links, hard_break_spans)
   rendered_text = restore_spans(rendered_text, html_spans, nil, highlights, links)
 
   -- Restore each source token once. Decoded destinations from reference

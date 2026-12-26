@@ -75,6 +75,7 @@ Or, once the plugin is installed, run `:MdRender demo` to see a built-in demo of
 - Neovim >= 0.12 (check `nvim --version`; uses `vim.api.nvim_ui_send` for terminal writes)
 - For inline images and video with the default native backend (`kitty`): a terminal supporting the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
   Verified on [WezTerm](https://wezfurlong.org/wezterm/), [Kitty](https://sw.kovidgoyal.net/kitty/), and [Ghostty](https://ghostty.org/) (macOS/Linux).
+  A GUI such as [ng](https://github.com/Shougo/ng) can also answer terminal queries with Neovim 0.13 or later.
 - The optional [Snacks backend](#optional-snacks-image-backend) also requires Unicode placeholders. Its documented setup targets Kitty, directly or inside tmux.
 
 <details>

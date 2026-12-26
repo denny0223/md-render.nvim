@@ -102,6 +102,7 @@ REQUIREMENTS						*md-render-requirements*
   - WezTerm (https://wezfurlong.org/wezterm/)
   - Kitty (https://sw.kovidgoyal.net/kitty/)
   - Ghostty (https://ghostty.org/)
+  - ng (https://github.com/Shougo/ng), a Neovim GUI; needs Neovim >= 0.13
 - The optional Snacks backend also requires Unicode placeholders. Its
   documented setup targets Kitty, directly or inside tmux.
   See |md-render-snacks-image| for its dependencies and configuration.

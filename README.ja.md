@@ -75,6 +75,7 @@ nvim +"MdRender pager" assets/showcase.md
 - Neovim >= 0.12（`nvim --version` で確認。端末への書き出しに `vim.api.nvim_ui_send` を使用）
 - デフォルトのネイティブバックエンド（`kitty`）での画像・動画のインライン表示には [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 対応ターミナルが必要。
   動作確認は [WezTerm](https://wezfurlong.org/wezterm/) / [Kitty](https://sw.kovidgoyal.net/kitty/) / [Ghostty](https://ghostty.org/)（macOS/Linux）で実施。
+  Neovim 0.13 以降では [ng](https://github.com/Shougo/ng) などの端末の問い合わせに応答する GUI も利用できます。
 - オプションの [Snacks バックエンド](#snacks-画像バックエンド) は Unicode プレースホルダーにも依存します。以下の設定例は Kitty 単体、または Kitty 内の tmux を対象としています。
 
 <details>

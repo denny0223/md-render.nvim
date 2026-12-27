@@ -42,10 +42,13 @@ for level = 1, 6 do
   source[#source + 1] = "這段正文應完整保留。"
 end
 local function build(lines, width)
+  -- Keep the last layout alive until its replacement can reuse the weak cache.
+  local content
   for _ = 1, 10 do
     local builder = Builder.new()
     builder:render_document(lines, { max_width = width, indent = "" })
-    local content, pending = builder:result(), false
+    content = builder:result()
+    local pending = false
     for _, entry in pairs(content.heading_layouts) do
       pending = pending or not entry.ready
     end

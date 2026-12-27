@@ -70,9 +70,11 @@ Features: ~
   definitions inside them do not define document links.
 - Images (PNG, JPEG, WebP, GIF, animated GIF) displayed inline via terminal
   graphics protocol
-- `<picture>` support: the source for the current 'background' is shown, and
-  the preview follows when the option changes.  Only `prefers-color-scheme` is
-  evaluated; any other `<source>` condition falls back to the `<img>`
+- `<picture>` follows 'background'. The first matching `<source>` supplies the
+  first URL in its `srcset`. It can be unconditional or use a single
+  `(prefers-color-scheme: dark)` or `(prefers-color-scheme: light)` query.
+  Sources with `type` or other conditions are skipped. Without a match the
+  preview uses `<img>`. Its alt text is kept in either case.
 - Video (MP4, WebM, MOV, AVI, MKV, M4V) played as animated frames inline
 - Mermaid diagrams rendered as images inline
 - PlantUML diagrams rendered as images inline, by a local renderer or by a

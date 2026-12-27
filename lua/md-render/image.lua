@@ -158,6 +158,19 @@ function M.end_sync_update()
 end
 
 -- ============================================================================
+-- Questions to the terminal
+-- ============================================================================
+
+local function can_query()
+  -- Apple Terminal echoes unknown APCs. tmux and Snacks own their transport.
+  return config.backend == "kitty"
+    and not vim.env.TMUX
+    and vim.env.TERM_PROGRAM ~= "tmux"
+    and vim.env.TERM_PROGRAM ~= "Apple_Terminal"
+    and #vim.api.nvim_list_uis() > 0
+end
+
+-- ============================================================================
 -- Terminal cell size detection via TIOCGWINSZ
 -- ============================================================================
 
@@ -177,6 +190,30 @@ end
 
 local TIOCGWINSZ = (vim.fn.has "mac" == 1 or vim.fn.has "bsd" == 1) and 0x40087468 or 0x5413
 
+-- The answer to CSI 16t: nil = not asked yet, false = the terminal is silent.
+---@type { cell_w: number, cell_h: number }|false|nil
+local _reported_cell = nil
+
+local function reset_cell()
+  tty_mod.cancel_request "\x1b[16t"
+  _reported_cell = nil
+end
+
+vim.api.nvim_create_autocmd("VimResized", { callback = reset_cell })
+vim.api.nvim_create_autocmd("OptionSet", { pattern = "guifont", callback = reset_cell })
+
+local function query_cell_size()
+  if _reported_cell == nil and can_query() then
+    local cell, cancelled = tty_mod.request("\x1b[16t", function(resp)
+      local h, w = resp:match "^\x1b%[6;(%d+);(%d+)t"
+      h, w = tonumber(h), tonumber(w)
+      if h and w and h > 0 and w > 0 then return { cell_w = w, cell_h = h } end
+    end)
+    if not cancelled then _reported_cell = cell or false end
+  end
+  return _reported_cell or nil
+end
+
 ---@param exact? boolean require measured pixels for heading hit targets
 ---@return { cell_w: number, cell_h: number }?
 function M.get_cell_size(exact)
@@ -185,9 +222,12 @@ function M.get_cell_size(exact)
   if IS_WINDOWS then return nil end
   ensure_ffi()
   local sz = ffi.new "winsize"
-  -- Try stdout (fd 1) first; after :restart it may be /dev/null,
-  -- so fall back to opening the discovered TTY device.
+  -- Try stdout (fd 1) first. It is not the terminal after :restart (it may be
+  -- /dev/null) nor in a GUI, so ask whatever draws the UI, and only then open
+  -- the discovered TTY device.
   if ffi.C.ioctl(1, TIOCGWINSZ, sz) ~= 0 then
+    local reported = query_cell_size()
+    if reported then return reported end
     local tty = tty_mod.get_tty_path()
     if not tty then return nil end
     local fd = ffi.C.open(tty, 0) -- O_RDONLY
@@ -1075,6 +1115,8 @@ local _anim_cmd = nil
 local _anim_checked = false
 local _image_id = 100
 local _session_cleared = false
+---@type boolean?
+local _direct = nil
 
 --- Check if running inside Ghostty terminal.
 --- Ghostty does not support t=t (temporary file transfer mode) in Kitty
@@ -1085,31 +1127,20 @@ local function is_ghostty()
   return _is_ghostty
 end
 
---- Probe via APC query (Neovim 0.13+: vim.tty.query_apc).
+--- Probe with a graphics query.
 --- Returns true when the terminal answered with a Kitty APC response, nil
 --- otherwise (silent terminals are "unknown" — caller should fall back to
 --- env var heuristics rather than treat silence as a definitive "no").
 ---@return true?
+---@return boolean? cancelled
 local function probe_kitty_via_apc()
-  local ok, tty = pcall(require, "vim.tty")
-  if not ok or type(tty) ~= "table" or type(tty.query_apc) ~= "function" then return nil end
-  -- Some terminals (notably Apple Terminal) echo unknown APC payloads back
-  -- into the buffer; skip the probe outright there.
-  if vim.env.TERM_PROGRAM == "Apple_Terminal" then return nil end
-  local supported = nil
   -- s=1, v=1 with no payload: the terminal replies "OK" or an error code
-  -- without actually drawing anything.
-  local query = "\x1b_Ga=q,s=1,v=1\x1b\\"
-  pcall(tty.query_apc, query, { timeout = 200 }, function(resp)
-    if type(resp) == "string" and resp:find("\x1b_G", 1, true) then
-      supported = true
-      return true
-    end
+  -- without actually drawing anything. The id is required: kitty does not reply
+  -- to a query without one, and over SSH there are no env vars to fall back to.
+  if not can_query() then return nil end
+  return tty_mod.request("\x1b_Ga=q,i=98,s=1,v=1\x1b\\", function(resp)
+    if resp:match "^\x1b_Gi=98;" then return true end
   end)
-  vim.wait(250, function()
-    return supported ~= nil
-  end, 20)
-  return supported
 end
 
 function M.supports_kitty()
@@ -1125,10 +1156,10 @@ function M.supports_kitty()
     _kitty_supported = require("md-render.snacks_image").supported()
     return _kitty_supported
   end
-  -- Prefer a real APC probe when Neovim provides one (0.13+). A silent
-  -- terminal returns nil and we fall through to env var heuristics — only
-  -- a positive APC response short-circuits.
-  if probe_kitty_via_apc() then
+  -- A silent terminal falls through to the environment hints.
+  local detected, cancelled = probe_kitty_via_apc()
+  if cancelled then return false end
+  if detected then
     _kitty_supported = true
     return true
   end
@@ -1163,6 +1194,8 @@ end
 --- Reset in-memory capability/probe caches; does not remove persistent files.
 function M.reset_cache()
   _kitty_supported = nil
+  _direct = nil
+  _reported_cell = nil
   _is_ghostty = nil
   _session_cleared = false
   _convert_cmd = nil
@@ -1744,6 +1777,60 @@ end
 -- Two-phase image display: transmit + put
 -- ============================================================================
 
+-- The protocol's limit on the payload of one direct (t=d) escape sequence.
+local CHUNK_SIZE = 4096
+
+local file_query
+
+local function needs_direct()
+  if _direct ~= nil then return _direct end
+  if not can_query() then return false end
+  -- An SSH client can have a different file at the very same path.
+  if vim.env.SSH_TTY then return true end
+
+  local path
+  if not file_query then
+    path = vim.fn.tempname()
+    local f = io.open(path, "wb")
+    if not f then return true end
+    f:write "\0\0\0" -- one RGB pixel
+    f:close()
+    file_query = string.format("\x1b_Ga=q,f=24,s=1,v=1,t=f,i=99;%s\x1b\\", vim.base64.encode(path))
+  end
+  local status, cancelled = tty_mod.request(file_query, function(resp)
+    return resp:match "^\x1b_Gi=99;([^\x1b]+)"
+  end)
+  if path then
+    os.remove(path)
+    file_query = nil
+  end
+  if cancelled then return true end
+  -- Preserve file transfer on silent local terminals.
+  _direct = status ~= nil and status ~= "OK"
+  return _direct
+end
+
+local function png_chunks(params, data, quiet)
+  local chunks = {}
+  for start = 1, #data, CHUNK_SIZE do
+    local last = start + CHUNK_SIZE - 1
+    local header = start == 1 and params or (quiet and "q=2," or "")
+    chunks[#chunks + 1] = string.format("\x1b_G%sm=%d;%s\x1b\\", header, last < #data and 1 or 0, data:sub(start, last))
+  end
+  return chunks
+end
+
+local function transmission(control, path, medium, direct)
+  if not direct then return string.format("\x1b_G%s,t=%s;%s\x1b\\", control, medium, vim.base64.encode(path)) end
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local data = f:read "*a"
+  f:close()
+  if medium == "t" then os.remove(path) end
+  if not data or data == "" then return nil end
+  return table.concat(png_chunks(control .. ",t=d,", vim.base64.encode(data), true))
+end
+
 local _image_paths = {} -- image_id → file path (for Ghostty a=T workaround)
 local _temp_image_paths = {} -- image_id → true for temp files that need cleanup
 
@@ -1896,6 +1983,8 @@ vim.api.nvim_create_autocmd("User", {
 
 vim.api.nvim_create_autocmd({ "UIEnter", "UILeave" }, {
   callback = function()
+    _kitty_supported, _direct, _reported_cell = nil, nil, nil
+    tty_mod.reset()
     M.reset_png()
     refresh_headings()
   end,
@@ -1944,12 +2033,7 @@ function M.transmit_png(data, callback, cols, rows)
     -- Separate commands let an intervening tmux clear free the uploaded PNG.
     params = params .. string.format("U=1,p=1,c=%d,r=%d,", cols or 1, rows or 1)
   end
-  local chunks = {}
-  for start = 1, #data, 4096 do
-    local more = start + 4096 <= #data and 1 or 0
-    local header = start == 1 and params or (connection and "q=2," or "")
-    chunks[#chunks + 1] = string.format("\x1b_G%sm=%d;%s\x1b\\", header, more, data:sub(start, start + 4095))
-  end
+  local chunks = png_chunks(params, data, connection)
   if connection then
     -- One DCS makes tmux forward the complete upload without interleaving its
     -- own screen clears between KGP chunks. Oversized DCS input is discarded.
@@ -1984,37 +2068,40 @@ function M.transmit_png(data, callback, cols, rows)
   return id
 end
 
+local function store_image(id, path, medium, direct)
+  local data = transmission(string.format("a=t,f=100,i=%d,q=2", id), path, medium, direct)
+  if not data then return nil end
+  term_write(data)
+  retain_image(id)
+  _image_paths[id] = path
+  return id
+end
+
+local function transmit_static(path, is_temp)
+  tty_mod.kitty_version()
+  local direct = needs_direct()
+  _image_id = _image_id + 1
+  -- Ghostty re-reads the file on every placement.
+  local medium = (is_temp and not is_ghostty()) and "t" or "f"
+  local id = store_image(_image_id, path, medium, direct)
+  if is_temp and is_ghostty() then
+    if id then
+      _temp_image_paths[id] = true
+    else
+      os.remove(path)
+    end
+  end
+  return id
+end
+
 --- Transmit image data to terminal (store without displaying).
---- The image can then be displayed cheaply with put_image().
 ---@param path string absolute path to image file
 ---@return integer? image_id
 function M.transmit_image(path)
   if not M.supports_kitty() then return nil end
-
   local png_path, is_temp = M.ensure_png(path)
   if not png_path then return nil end
-
-  tty_mod.kitty_version()
-  _image_id = _image_id + 1
-  local id = _image_id
-
-  local b64_path = vim.base64.encode(png_path)
-  -- Ghostty does not support t=t; always use t=f and delete temp files ourselves
-  local t = (is_temp and not is_ghostty()) and "t" or "f"
-
-  -- a=t: transmit and store, q=2: suppress all responses
-  local message = string.format("\x1b_Ga=t,f=100,t=%s,i=%d,q=2;%s\x1b\\", t, id, b64_path)
-  term_write(message)
-  retain_image(id)
-
-  if is_temp and is_ghostty() then
-    -- Ghostty uses a=T (re-reads the file on each placement), so keep temp
-    -- files alive until the image is deleted.  Mark for deferred cleanup.
-    _temp_image_paths[id] = true
-  end
-
-  _image_paths[id] = png_path
-  return id
+  return transmit_static(png_path, is_temp)
 end
 
 local MAX_ANIM_FRAMES = 300 -- max frames to extract (= 60 seconds at 5 fps)
@@ -2109,14 +2196,15 @@ function M.transmit_animated(path)
   local frame_w, frame_h = M.image_dimensions(cached[1])
 
   tty_mod.kitty_version()
+  local direct = needs_direct()
   local frame_ids = {}
   for _, frame_path in ipairs(cached) do
     _image_id = _image_id + 1
-    local id = _image_id
-    local b64_path = vim.base64.encode(frame_path)
-    term_write(string.format("\x1b_Ga=t,f=100,t=f,i=%d,q=2;%s\x1b\\", id, b64_path))
-    retain_image(id)
-    _image_paths[id] = frame_path
+    local id = store_image(_image_id, frame_path, "f", direct)
+    if not id then
+      M.delete_images(frame_ids)
+      return nil
+    end
     table.insert(frame_ids, id)
   end
 
@@ -2140,24 +2228,13 @@ function M.transmit_image_async(path, callback)
       callback(nil)
       return
     end
-    tty_mod.kitty_version()
-    _image_id = _image_id + 1
-    local id = _image_id
-    local b64_path = vim.base64.encode(png_path)
-    -- Ghostty does not support t=t; always use t=f and delete temp files ourselves
-    local t = (is_temp and not is_ghostty()) and "t" or "f"
-    term_write(string.format("\x1b_Ga=t,f=100,t=%s,i=%d,q=2;%s\x1b\\", t, id, b64_path))
-    retain_image(id)
-    if is_temp and is_ghostty() then _temp_image_paths[id] = true end
-    _image_paths[id] = png_path
-    -- Return actual transmitted dimensions when the converted PNG differs from
-    -- the source (conversion may have resized, e.g. large JPEG → 2000px PNG).
-    -- Cached PNGs are not "temp" but their dimensions still differ from the
-    -- source, so callers must use these to compute correct source rectangles.
+    -- Conversion may resize the source. Measure before a temporary PNG is removed.
     local tx_w, tx_h
     if png_path ~= path then
       tx_w, tx_h = M.image_dimensions(png_path)
     end
+    local id = transmit_static(png_path, is_temp)
+    if not id then return callback(nil) end
     callback(id, tx_w, tx_h)
   end)
 end
@@ -2281,7 +2358,9 @@ function M.transmit_animated_async(path, callback, owner)
   local function transmit_frames(frames)
     local frame_w, frame_h = M.image_dimensions(frames[1])
     local total = #frames
-    local BATCH_SIZE = 10
+    tty_mod.kitty_version()
+    local direct = needs_direct()
+    local BATCH_SIZE = direct and 1 or 10
 
     -- Pre-allocate all frame IDs so the caller receives the full list
     local all_ids = {}
@@ -2295,14 +2374,18 @@ function M.transmit_animated_async(path, callback, owner)
     ---@return integer last  index of the last frame sent
     local function send_batch(first)
       local last = math.min(first + BATCH_SIZE - 1, total)
-      tty_mod.kitty_version()
       M.begin_batch()
       for i = first, last do
         -- Cleanup may release these IDs before the background batch runs.
         if _image_paths[all_ids[i]] == frames[i] then
-          local b64_path = vim.base64.encode(frames[i])
-          term_write(string.format("\x1b_Ga=t,f=100,t=f,i=%d,q=2;%s\x1b\\", all_ids[i], b64_path))
-          retain_image(all_ids[i])
+          if not store_image(all_ids[i], frames[i], "f", direct) then
+            M.flush_batch()
+            M.delete_images(vim.list_slice(all_ids, i))
+            for j = total, i, -1 do
+              all_ids[j] = nil
+            end
+            return total
+          end
         end
       end
       M.flush_batch()
@@ -2310,6 +2393,7 @@ function M.transmit_animated_async(path, callback, owner)
     end
 
     local sent = send_batch(1)
+    if #all_ids == 0 then return nil end
     if sent < total then
       -- Detached: this is background feeding, and a child task would make the
       -- caller wait for the last frame before it could show the first.
@@ -2485,15 +2569,13 @@ function M.put_image(image_id, win, row, col, display_cols, display_rows, anim_p
     -- Transmit and display in one step (a=T).
     -- Used for animated GIFs and as a Ghostty workaround: Ghostty does not
     -- reliably place images with a=p after a=t, so we re-transmit each time.
-    local b64_path = vim.base64.encode(img_path)
-    message = string.format(
-      "\x1b_Ga=T,f=100,t=f,i=%d,c=%d,r=%d%s,C=1,q=2;%s\x1b\\",
-      image_id,
-      display_cols,
-      display_rows,
-      crop_params,
-      b64_path
+    message = transmission(
+      string.format("a=T,f=100,i=%d,c=%d,r=%d%s,C=1,q=2", image_id, display_cols, display_rows, crop_params),
+      img_path,
+      "f",
+      needs_direct()
     )
+    if not message then return end
   else
     -- Static: put a previously transmitted image
     message =
@@ -2516,12 +2598,11 @@ end
 
 --- Delete all images and placements from terminal memory.
 function M.delete_all()
-  if not M.supports_kitty() then return end
   -- d=A leaves virtual placements alive. Release our retained uploads by ID.
   for id in pairs(_retained_images) do
     M.delete_image(id)
   end
-  term_write "\x1b_Ga=d,d=A,q=2\x1b\\"
+  if M.supports_kitty() then term_write "\x1b_Ga=d,d=A,q=2\x1b\\" end
   for id, path in pairs(_image_paths) do
     if _temp_image_paths[id] then os.remove(path) end
   end
@@ -2551,19 +2632,13 @@ function M.delete_image(image_id)
     png_connections[image_id] = nil
     return
   end
-  if not M.supports_kitty() then return end
-  term_write(string.format("\x1b_Ga=d,d=I,i=%d\x1b\\", image_id))
-  if _temp_image_paths[image_id] and _image_paths[image_id] then
-    os.remove(_image_paths[image_id])
-    _temp_image_paths[image_id] = nil
-  end
-  _image_paths[image_id] = nil
+  M.delete_images { image_id }
 end
 
---- Delete multiple images
+--- Forget ownership before any probe can yield to a deferred frame upload.
 ---@param image_ids integer[]
 function M.delete_images(image_ids)
-  if not M.supports_kitty() or #image_ids == 0 then return end
+  if #image_ids == 0 then return end
   local parts = {}
   for _, id in ipairs(image_ids) do
     _retained_images[id] = nil
@@ -2574,7 +2649,7 @@ function M.delete_images(image_ids)
     end
     _image_paths[id] = nil
   end
-  term_write(table.concat(parts))
+  if M.supports_kitty() then term_write(table.concat(parts)) end
 end
 
 --- Clear all images from terminal memory (once per Neovim session).

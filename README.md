@@ -75,6 +75,7 @@ Or, once the plugin is installed, run `:MdRender demo` to see a built-in demo of
 - Neovim >= 0.12 (check `nvim --version`; uses `vim.api.nvim_ui_send` for terminal writes)
 - For inline images and video with the default native backend (`kitty`): a terminal supporting the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
   Verified on [WezTerm](https://wezfurlong.org/wezterm/), [Kitty](https://sw.kovidgoyal.net/kitty/), and [Ghostty](https://ghostty.org/) (macOS/Linux).
+  A GUI such as [ng](https://github.com/Shougo/ng) can report its cell size and request direct image data by rejecting file transfers.
 - The optional [Snacks backend](#optional-snacks-image-backend) also requires Unicode placeholders. Its documented setup targets Kitty, directly or inside tmux.
 
 <details>
@@ -604,6 +605,8 @@ Check `:version` for Neovim 0.12+ and `:messages` for startup errors, then verif
 <summary><strong>Images don't show — only their alt text or filenames appear</strong></summary>
 
 With the default native backend, inline image display requires a terminal supporting the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), such as **WezTerm**, **Kitty**, or **Ghostty**. For Kitty inside tmux, use the [Snacks setup and checks](#optional-snacks-image-backend), including `allow-passthrough`. Enabling tmux passthrough alone does not add tmux support to the native backend.
+
+Over plain SSH to Kitty, the native backend sends PNG data through the terminal when `SSH_TTY` is set. Run conversion and diagram tools on the Neovim host. Animations and video can use substantial bandwidth.
 
 </details>
 

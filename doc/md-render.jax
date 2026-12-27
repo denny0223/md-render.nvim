@@ -101,9 +101,16 @@ md-render.nvim は Neovim 用の Markdown レンダリングエンジンです�
   - WezTerm (https://wezfurlong.org/wezterm/)
   - Kitty (https://sw.kovidgoyal.net/kitty/)
   - Ghostty (https://ghostty.org/)
+  - ng (https://github.com/Shougo/ng) などの GUI
 - オプションの Snacks バックエンドは Unicode プレースホルダーにも依存します。
   設定例は Kitty 単体、または Kitty 内の tmux を対象としています。
   必要な依存関係と設定は |md-render-snacks-image| を参照してください。
+
+Kitty から通常の SSH で接続し、$SSH_TTY が設定されている場合、ネイティブ
+バックエンドは PNG データを端末に直接送ります。変換や図の描画に必要な
+ツールは Neovim 側に用意してください。アニメーションや動画は多くの帯域を
+使うことがあります。GUI は CSI 16t でセルサイズを報告し、ファイル転送を
+拒否すると画像データを直接受け取れます。
 
                                                         *md-render-health*
 インストール後に Neovim を再起動し、:MdRender demo で読み込みます。

@@ -75,6 +75,7 @@ nvim +"MdRender pager" assets/showcase.md
 - Neovim >= 0.12（`nvim --version` で確認。端末への書き出しに `vim.api.nvim_ui_send` を使用）
 - デフォルトのネイティブバックエンド（`kitty`）での画像・動画のインライン表示には [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 対応ターミナルが必要。
   動作確認は [WezTerm](https://wezfurlong.org/wezterm/) / [Kitty](https://sw.kovidgoyal.net/kitty/) / [Ghostty](https://ghostty.org/)（macOS/Linux）で実施。
+  [ng](https://github.com/Shougo/ng) などの GUI では、セルサイズの問い合わせに応答し、ファイル転送を拒否すると画像データを直接受け取れます。
 - オプションの [Snacks バックエンド](#snacks-画像バックエンド) は Unicode プレースホルダーにも依存します。以下の設定例は Kitty 単体、または Kitty 内の tmux を対象としています。
 
 <details>
@@ -608,6 +609,8 @@ require("snacks").setup({
 <summary><strong>画像が表示されない（alt テキストやファイル名だけが出る）</strong></summary>
 
 デフォルトのネイティブバックエンドでは、**WezTerm**、**Kitty**、**Ghostty** などの [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 対応ターミナルが必要です。Kitty 内の tmux では、`allow-passthrough` を含む [Snacks の設定と確認手順](#snacks-画像バックエンド) に従ってください。tmux の passthrough を有効にするだけでは、ネイティブバックエンドに tmux 対応は追加されません。
+
+Kitty から通常の SSH で接続し、`SSH_TTY` が設定されている場合、ネイティブバックエンドは PNG データを端末に直接送信します。変換や図の描画に必要なツールは Neovim 側に用意してください。アニメーションや動画は多くの帯域を使うことがあります。
 
 </details>
 

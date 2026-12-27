@@ -1163,5 +1163,285 @@ test("set_download_fn: reporting failure answers nil without falling back", func
   sys.restore()
 end)
 
+-- ============================================================================
+-- Asking the terminal: transmission medium and cell size
+-- ============================================================================
+
+local function respond(sequence)
+  vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = sequence } })
+end
+
+--- Drive the actual TermResponse listeners on both supported Neovim versions.
+local function with_terminal(reply, fn)
+  local uis, send = vim.api.nvim_list_uis, vim.api.nvim_ui_send
+  local written, asked, saved = {}, {}, {}
+  local env = { "TERM_PROGRAM", "TMUX", "SSH_TTY", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_EXECUTABLE" }
+  for _, name in ipairs(env) do
+    saved[name] = vim.env[name]
+    vim.env[name] = nil
+  end
+  vim.api.nvim_list_uis = function()
+    return { {} }
+  end
+  vim.api.nvim_ui_send = function(data)
+    if data == "\27[>0q" then
+      respond "\27P>|other"
+    elseif data:match "^\27_Ga=q," or data == "\27[16t" then
+      table.insert(asked, data)
+      local resp = reply(data)
+      if resp then respond(resp) end
+    else
+      table.insert(written, data)
+    end
+  end
+  image.reset_cache()
+  image._set_kitty_supported(true)
+  local ok, err = pcall(fn)
+  vim.api.nvim_list_uis, vim.api.nvim_ui_send = uis, send
+  for _, name in ipairs(env) do
+    vim.env[name] = saved[name]
+  end
+  image.reset_cache()
+  if not ok then error(err) end
+  return table.concat(written), asked
+end
+
+--- A file that passes for a PNG, `size` bytes long.
+local function fake_png(size)
+  local path = vim.fn.tempname() .. ".png"
+  local data = "\137PNG\r\n\26\n" .. ("0123456789abcdef"):rep(math.ceil(size / 16))
+  data = data:sub(1, size)
+  local f = assert(io.open(path, "wb"))
+  f:write(data)
+  f:close()
+  return path, data
+end
+
+test("supports_kitty: kitty over SSH is detected by its answer alone", function()
+  local out, asked = with_terminal(function(payload)
+    local id = payload:match "^\x1b_G[^;]*i=(%d+)"
+    return id and ("\x1b_Gi=%s;ENODATA:Insufficient image data"):format(id)
+  end, function()
+    vim.env.SSH_TTY = "/dev/pts/1"
+    image._set_kitty_supported(nil)
+    assert_true(image.supports_kitty(), "an answer is enough without any env var")
+    image.transmit_image(test_png)
+  end)
+  assert_eq(#asked, 1, "SSH does not try a path on the client")
+  assert_match(out, "a=t,.-t=d,m=0;", "send the bytes even if the same path exists locally")
+end)
+
+test("supports_kitty: an unrelated image ACK is not a probe reply", function()
+  with_terminal(function()
+    return "\27_Gi=101;OK"
+  end, function()
+    image._set_kitty_supported(nil)
+    assert_true(not image.supports_kitty(), "ignore replies to other image IDs")
+  end)
+end)
+
+test("transmit: concurrent conversions share the pending file query", function()
+  local ids = {}
+  local function upload()
+    image.transmit_image_async(test_png, function(id)
+      ids[#ids + 1] = id
+    end)
+  end
+  local out, asked = with_terminal(function()
+    vim.schedule(function()
+      vim.schedule(function()
+        respond "\27_Gi=99;EINVAL:files not supported"
+      end)
+      upload()
+    end)
+    return "\27_Gi=101;OK"
+  end, function()
+    upload()
+    assert_true(
+      vim.wait(1000, function()
+        return #ids == 2
+      end),
+      "both uploads finish"
+    )
+  end)
+  assert_eq(#asked, 1, "one file probe")
+  assert_true(ids[1] ~= ids[2], "each upload keeps its own ID")
+  local _, sent = out:gsub("t=d,m=0;", "")
+  assert_eq(sent, 2, "neither conversion used a path while the probe was pending")
+end)
+
+test("transmit: a file disappearing during the probe does not get a live ID", function()
+  local path = fake_png(100)
+  local out = with_terminal(function()
+    os.remove(path)
+    return "\27_Gi=99;ENOENT"
+  end, function()
+    assert_nil(image.transmit_image(path), "no image ID on read failure")
+  end)
+  assert_eq(out, "", "nothing uploaded or retained")
+end)
+
+test("transmit: UI replacement invalidates the cached medium", function()
+  local status = "OK"
+  local out, asked = with_terminal(function()
+    return "\27_Gi=99;" .. status
+  end, function()
+    image.transmit_image(test_png)
+    status = "EINVAL"
+    vim.api.nvim_exec_autocmds("UIEnter", {})
+    image._set_kitty_supported(true)
+    image.transmit_image(test_png)
+  end)
+  assert_eq(#asked, 2, "probe each UI once")
+  assert_match(out, "t=f;.-t=d,m=0;", "the second UI gets bytes")
+end)
+
+test("transmit: a new UI cannot inherit a pending file reply", function()
+  local first = true
+  local out, asked = with_terminal(function()
+    if first then
+      first = false
+      vim.schedule(function()
+        vim.api.nvim_exec_autocmds("UIEnter", {})
+        image._set_kitty_supported(true)
+        respond "\27_Gi=99;OK"
+      end)
+    else
+      return "\27_Gi=99;EINVAL"
+    end
+  end, function()
+    image.transmit_image(test_png)
+    image.transmit_image(test_png)
+  end)
+  assert_eq(#asked, 2, "new UI is queried again")
+  assert_nil(out:find("t=f;", 1, true), "old file support is discarded")
+end)
+
+test("transmit: closing a detached animation stops the next direct batch", function()
+  local extract = image.extract_frames_async
+  image.extract_frames_async = function(_, cb)
+    cb { test_png, test_png, test_png }
+  end
+  local out = with_terminal(function()
+    return "\27_Gi=99;EINVAL"
+  end, function()
+    local closed
+    image.transmit_animated_async(test_png, function(ids)
+      vim.api.nvim_list_uis = function()
+        return {}
+      end
+      vim.api.nvim_exec_autocmds("UILeave", {})
+      image._set_kitty_supported(false)
+      image.delete_images(ids)
+      closed = true
+    end)
+    assert_true(
+      vim.wait(500, function()
+        return closed
+      end),
+      "the first frame arrived"
+    )
+    vim.wait(100)
+  end)
+  image.extract_frames_async = extract
+  local _, sent = out:gsub("t=d,m=0;", "")
+  assert_eq(sent, 1, "no frame transmitted after UI teardown")
+end)
+
+test("transmit: a missing direct frame stops the sequence at the last good upload", function()
+  local extract = image.extract_frames_async
+  local missing = vim.fn.tempname()
+  image.extract_frames_async = function(_, cb)
+    cb { test_png, missing, test_png }
+  end
+  local out = with_terminal(function()
+    return "\27_Gi=99;EINVAL"
+  end, function()
+    local frames
+    image.transmit_animated_async(test_png, function(ids)
+      frames = ids
+    end)
+    assert_true(
+      vim.wait(500, function()
+        return frames and #frames == 1
+      end),
+      "discard unavailable frames"
+    )
+    image.delete_images(frames)
+  end)
+  image.extract_frames_async = extract
+  local _, sent = out:gsub("t=d,m=0;", "")
+  assert_eq(sent, 1, "only the readable prefix is sent")
+end)
+
+test("transmit: Ghostty re-reads the image when it needs direct data", function()
+  local out = with_terminal(function()
+    return "\27_Gi=99;EINVAL"
+  end, function()
+    vim.env.TERM_PROGRAM = "ghostty"
+    local id = image.transmit_image(test_png)
+    image.put_image(id, vim.api.nvim_get_current_win(), 0, 0, 1, 1, nil, 4, 4)
+    image.delete_image(id)
+  end)
+  assert_match(out, "a=t,.-t=d,m=0;.-a=T,.-t=d,m=0;", "both upload and placement carry bytes")
+end)
+
+test("transmit: a terminal that refuses files gets the data in chunks", function()
+  local path, data = fake_png(7000)
+  local out, asked = with_terminal(function()
+    return '\x1b_Gi=99;EINVAL:transmission medium "f" not supported\x1b\\'
+  end, function()
+    image.transmit_image(path)
+    image.transmit_image(path)
+  end)
+  assert_eq(#asked, 1, "the terminal is asked only once")
+
+  local images, chunks = {}, {}
+  for keys, payload in out:gmatch "\x1b_G([^;]*);([^\x1b]*)\x1b\\" do
+    table.insert(chunks, keys)
+    assert_true(#payload <= 4096, "a chunk stays within the protocol's limit")
+    if keys:find("a=t", 1, true) then table.insert(images, "") end
+    images[#images] = images[#images] .. payload
+  end
+  assert_eq(#images, 2, "both images were sent")
+  assert_eq(vim.base64.decode(images[1]), data, "the chunks add up to the file")
+  assert_match(chunks[1], "f=100.*t=d,m=1$", "the first chunk has the control keys and announces more")
+  assert_eq(chunks[2], "q=2,m=1", "a middle chunk only continues")
+  assert_eq(chunks[3], "q=2,m=0", "the last chunk ends the image")
+  os.remove(path)
+end)
+
+test("transmit: a terminal that opens files, or stays silent, gets the path", function()
+  for name, reply in pairs { ok = "\x1b_Gi=99;OK\x1b\\", silent = false } do
+    local path = fake_png(100)
+    local out = with_terminal(function()
+      return reply
+    end, function()
+      image.transmit_image(path)
+    end)
+    assert_match(out, "t=f;" .. vim.pesc(vim.base64.encode(path)) .. "\x1b", name .. ": the path is sent")
+    os.remove(path)
+  end
+end)
+
+test("get_cell_size: a UI without a TTY is asked, and again after a resize", function()
+  -- The test runs with stdout redirected or not; only the former gets this far.
+  if uv.guess_handle(1) == "tty" then return end
+  local h = 27
+  local _, asked = with_terminal(function(payload)
+    if payload == "\x1b[16t" then return ("\x1b[6;%d;13t"):format(h) end
+  end, function()
+    assert_eq(image.get_cell_size(), { cell_w = 13, cell_h = 27 }, "the reported size is used")
+    image.get_cell_size()
+    h = 30
+    vim.api.nvim_exec_autocmds("VimResized", {})
+    assert_eq(image.get_cell_size(), { cell_w = 13, cell_h = 30 }, "a resize asks again")
+    h = 32
+    vim.api.nvim_exec_autocmds("OptionSet", { pattern = "guifont" })
+    assert_eq(image.get_cell_size(true), { cell_w = 13, cell_h = 32 }, "a font change asks again")
+  end)
+  assert_eq(#asked, 3, "the answer is remembered in between")
+end)
+
 print(string.format("\n%d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

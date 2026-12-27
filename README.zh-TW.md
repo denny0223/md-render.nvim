@@ -74,6 +74,7 @@ nvim +"MdRender pager" assets/showcase.md
 
 - Neovim >= 0.12，以 `nvim --version` 確認；使用 `vim.api.nvim_ui_send` 寫入終端機。
 - 預設的原生圖片後端（`kitty`）需要支援 [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 的終端機，才能在文件中顯示圖片與影片。已在 [WezTerm](https://wezfurlong.org/wezterm/)、[Kitty](https://sw.kovidgoyal.net/kitty/) 與 [Ghostty](https://ghostty.org/) 的 macOS/Linux 環境驗證。
+  [ng](https://github.com/Shougo/ng) 等 GUI 可回報字元格尺寸，並在拒絕檔案傳輸後直接接收圖片資料。
 - 選用的 [Snacks 後端](#選用-snacks-圖片後端)還需要 Unicode 佔位字元支援。本文的設定方式以 Kitty 為對象，包含 Kitty 內執行 tmux 的情況。
 
 <details>
@@ -597,6 +598,8 @@ require("snacks").setup({
 <summary><strong>圖片沒有顯示，只有替代文字或檔名</strong></summary>
 
 預設原生後端需要支援 [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 的終端機，例如 **WezTerm**、**Kitty** 或 **Ghostty**。若在 Kitty 內使用 tmux，請依 [Snacks 的設定與確認步驟](#選用-snacks-圖片後端)操作，包括啟用 `allow-passthrough`。單獨啟用 tmux 的 passthrough，不會讓原生後端取得 tmux 支援。
+
+從 Kitty 透過一般 SSH 連線且設有 `SSH_TTY` 時，原生後端會直接將 PNG 資料傳到終端機。請在執行 Neovim 的主機上安裝轉檔與繪製圖表的工具。動畫和影片可能占用大量頻寬。
 
 </details>
 

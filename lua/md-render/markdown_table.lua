@@ -4,6 +4,7 @@
 
 ---@class MdRender.MarkdownTable.ParsedCell
 ---@field text string rendered text (inline markdown processed)
+---@field picture? string resolved HTML for image placement
 ---@field segments? {text: string, byte_start: integer}[] lines ending at br tags, in rendered byte coordinates
 ---@field highlights MdRender.Markdown.Highlight[] highlights from markdown.render()
 ---@field links MdRender.Markdown.Link[] links from markdown.render()
@@ -18,6 +19,7 @@ local MarkdownTable = {}
 local wrap_mod = require "md-render.wrap"
 local fence_mod = require "md-render.fence"
 local inline = require "md-render.inline"
+local picture = require "md-render.picture"
 
 --- Split a table row into cell strings (trim leading/trailing whitespace)
 ---@param line string
@@ -274,11 +276,13 @@ function MarkdownTable.parse(lines, repo_base_url, autolinks, ref_links, raw_htm
   -- Choose the first cell in Markdown order before wrapping can put a later cell's marker above it.
   local context =
     { table_cell = true, raw_html = raw_html, seen_footnotes = footnote_map and next(footnote_map) and {} }
-  local function process_cell(text)
+  local function process_cell(original)
+    local text = raw_html and original or picture.resolve(original, nil, ref_links)
     local rendered, highlights, links, _, _, _, _, _, breaks =
       markdown.render(text, repo_base_url, autolinks, ref_links, footnote_map, true, context)
     return {
       text = rendered,
+      picture = text ~= original and text or nil,
       highlights = highlights,
       links = links,
       segments = cell_segments(rendered, breaks, highlights),
@@ -385,7 +389,8 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
   ---@param _cell MdRender.MarkdownTable.ParsedCell
   ---@param raw_text string original cell text before markdown rendering
   ---@return string? alt, string? url, boolean? is_video, string? href
-  local function cell_image(_cell, raw_text)
+  local function cell_image(cell, raw_text)
+    raw_text = cell.picture or raw_text
     local images = inline.image_line(raw_text, parsed_table.ref_links)
     local alt
     if images and #images == 1 then
@@ -407,14 +412,8 @@ function MarkdownTable.render(parsed_table, indent, max_width, buf_dir, max_rows
     local img_end = stripped:lower():match "^<img%s" and inline.html_end(stripped, 1)
     local img_tag = img_end and stripped:sub(img_end + 1):match "^%s*$" and stripped:sub(1, img_end)
     if img_tag then
-      local src = inline.html_target(img_tag)
-      if src then
-        local quoted
-        alt, quoted = inline.html_attribute(img_tag, "alt")
-        if not quoted then alt = "" end
-        local image_mod = require "md-render.image"
-        return alt, src, image_mod.is_video_file(src)
-      end
+      local src, caption = inline.html_image(img_tag)
+      if src then return caption or "", src, require("md-render.image").is_video_file(src) end
     end
     -- Try <video src="...">...</video> or <video><source src="...">...</video>
     local video_start = stripped:lower():match "^<video[%s>]" and inline.html_end(stripped, 1)

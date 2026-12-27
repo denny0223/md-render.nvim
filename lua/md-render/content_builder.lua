@@ -258,6 +258,7 @@ local function to_superscript(n)
   return table.concat(result)
 end
 
+local picture = require "md-render.picture"
 local wrap_mod = require "md-render.wrap"
 local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
@@ -3200,6 +3201,23 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
   end
   for _, group in pairs(groups) do
     local html = table.concat(group.lines, "\n")
+    local kind = html_block.start(group.lines[1], false)
+    if kind and kind >= 6 then
+      local resolved = picture.resolve(html, nil, nil, true)
+      if resolved ~= html then
+        for row, line in ipairs(vim.split(resolved, "\n", { plain = true })) do
+          local src, original = group.sources[row], group.lines[row]
+          if line ~= original then
+            group.lines[row] = line
+            lines[src] = lines[src]:sub(1, #lines[src] - #original) .. line
+            source_origins[src].picture_hidden = not line:find "%S"
+              and not list_bases[src]
+              and not source_origins[src].list_prefixes
+          end
+        end
+        html = resolved
+      end
+    end
     local literal_ranges = Markdown.html_literal_ranges(html, true)
     local literal_index, literal_offset = 1, 1
     for row, line in ipairs(group.lines) do
@@ -3222,7 +3240,6 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
       source_origins[group.sources[row]].html_literal_ranges = #ranges > 0 and ranges or nil
       literal_offset = finish + 1
     end
-    local kind = html_block.start(group.lines[1], false)
     -- Types 1–5 have their own literal closing-line and suffix contract.
     if kind and kind >= 6 then
       local starts, offset = {}, 1
@@ -4083,7 +4100,7 @@ function ContentBuilder:render_document(lines, opts)
       render_figure_caption(figure_indent, figure_width)
       in_figure, figure_owner = false, nil
     end
-    if html_heading_rows[src_indices[src_idx]] then goto continue end
+    if origin.picture_hidden or html_heading_rows[src_indices[src_idx]] then goto continue end
     local quoted_content, quote_column = line, origin.column
     local quote_depth = 0
     while quoted_content:match "^>" and quote_depth < #origin.quote_columns do
@@ -4361,6 +4378,7 @@ function ContentBuilder:render_document(lines, opts)
       and not origin.html_details_fallback
     local display_html = structure_html and not literal_html
     if display_html then
+      if not origin.html then line = picture.resolve(line, nil, ref_links) end
       local offset
       line, offset = unwrap_html_wrapper(line, literal_ranges)
       if not line then goto continue end
@@ -5390,7 +5408,7 @@ function ContentBuilder:render_document(lines, opts)
 
       if not handled then
         -- Markdown media reuses the inline scanner's destination/reference ownership.
-        local img_path, img_alt, img_video
+        local img_path, img_alt, img_video, img_href
         local image_text = quote_depth == 0 and atx_content or line
         local img_entries = not current_alert_type and inline.image_line(image_text, ref_links) or {}
         local image_sources = #img_entries > 0 and require("md-render.source_map").new(image_text)
@@ -5413,10 +5431,18 @@ function ContentBuilder:render_document(lines, opts)
           do
             local img_tag = html_image_tag(image_text)
             if img_tag then
-              img_path = inline.html_target(img_tag)
-              local quoted
-              img_alt, quoted = inline.html_attribute(img_tag, "alt")
-              if not quoted then img_alt = nil end
+              img_path, img_alt = inline.html_image(img_tag)
+              local row = html_rows[src_indices[src_idx]]
+              -- An enclosing anchor precedes the image's own link.
+              if
+                row
+                and #row.links == 2
+                and row.links[1].col_start <= row.links[2].col_start
+                and row.links[1].col_end >= row.links[2].col_end
+                and row.links[2].url == img_path
+              then
+                img_href = row.links[1].url
+              end
             end
           end
           -- HTML video: <video src="url">...</video> or <video><source src="url">...</video>
@@ -5458,7 +5484,11 @@ function ContentBuilder:render_document(lines, opts)
         end
 
         if img_path and img_path ~= "" then
-          table.insert(img_entries, { alt = img_alt, path = img_path, video = img_video })
+          local source_row = require("md-render.source_map").new(image_text):at(image_text:match "^%s*()" - 1)
+          table.insert(
+            img_entries,
+            { alt = img_alt, path = img_path, video = img_video, href = img_href, source_row = source_row }
+          )
         end
 
         local saved_image_source = self._current_source_line

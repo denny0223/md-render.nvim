@@ -102,13 +102,15 @@ REQUIREMENTS						*md-render-requirements*
   - WezTerm (https://wezfurlong.org/wezterm/)
   - Kitty (https://sw.kovidgoyal.net/kitty/)
   - Ghostty (https://ghostty.org/)
-  - ng (https://github.com/Shougo/ng), a Neovim GUI; needs Neovim >= 0.13
+  - A GUI such as ng (https://github.com/Shougo/ng)
 - The optional Snacks backend also requires Unicode placeholders. Its
   documented setup targets Kitty, directly or inside tmux.
   See |md-render-snacks-image| for its dependencies and configuration.
 
-Over SSH, Neovim >= 0.13 on the remote host asks the terminal what it can do
-and sends the image data itself.
+Over plain SSH to Kitty with $SSH_TTY set, the native backend sends PNG
+data directly. Install conversion and diagram tools on the Neovim host.
+Animations and video can use substantial bandwidth. A GUI can report its
+cell size with CSI 16t and receive data directly by rejecting file transfers.
 
                                                         *md-render-health*
 After installation, restart Neovim and run :MdRender demo to load the plugin,

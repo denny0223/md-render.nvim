@@ -107,6 +107,9 @@ REQUIREMENTS						*md-render-requirements*
   documented setup targets Kitty, directly or inside tmux.
   See |md-render-snacks-image| for its dependencies and configuration.
 
+Over SSH, Neovim >= 0.13 on the remote host asks the terminal what it can do
+and sends the image data itself.
+
                                                         *md-render-health*
 After installation, restart Neovim and run :MdRender demo to load the plugin,
 including lazy-loaded setups. Run :checkhealth md-render to check the selected

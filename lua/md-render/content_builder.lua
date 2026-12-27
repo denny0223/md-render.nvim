@@ -258,6 +258,7 @@ local function to_superscript(n)
   return table.concat(result)
 end
 
+local picture = require "md-render.picture"
 local wrap_mod = require "md-render.wrap"
 local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
@@ -4361,6 +4362,7 @@ function ContentBuilder:render_document(lines, opts)
       and not origin.html_details_fallback
     local display_html = structure_html and not literal_html
     if display_html then
+      line = picture.resolve(line)
       local offset
       line, offset = unwrap_html_wrapper(line, literal_ranges)
       if not line then goto continue end

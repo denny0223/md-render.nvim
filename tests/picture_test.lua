@@ -281,8 +281,81 @@ test("the preview follows 'background'", function()
     end, 10)
   end
   assert_eq(shows "d.png", true, "dark image first")
+  local session = preview._sessions[buf]
+  local rebuild, builds = session.rebuild, 0
+  session.rebuild = function(self, ...)
+    builds = builds + 1
+    return rebuild(self, ...)
+  end
   vim.o.background = "light"
+  vim.api.nvim_exec_autocmds("ColorScheme", { pattern = "default" })
   assert_eq(shows "l.png", true, "light image after the change")
+  vim.wait(30, function()
+    return false
+  end)
+  assert_eq(builds, 1, "background and colorscheme share one rebuild")
+  builds = 0
+  vim.o.background = "dark"
+  assert_eq(shows "d.png", true, "OptionSet works without ColorScheme")
+  assert_eq(builds, 1, "one standalone background rebuild")
+  session.rebuild = rebuild
+end)
+
+test("hidden jumps and reentrant builds never fetch the stale picture", function()
+  vim.cmd "tabnew"
+  vim.o.background = "dark"
+  vim.o.hidden = true
+  vim.bo.filetype = "markdown"
+  local dark = "https://example.invalid/dark.png"
+  local light = "https://example.invalid/light.png"
+  local markup =
+    pic('<source media="(prefers-color-scheme: dark)" srcset="' .. dark .. '">', '<img src="' .. light .. '">')
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { markup, "", "# Target" })
+  local requests = {}
+  image._set_kitty_supported(true)
+  image._test_cell_size = { cell_w = 10, cell_h = 20 }
+  image.set_download_fn(function(url, _, callback)
+    requests[#requests + 1] = url
+    callback(false)
+    return true
+  end)
+  preview.toggle()
+  local session = preview._sessions[vim.api.nvim_get_current_buf()]
+  assert_eq(
+    vim.wait(1000, function()
+      return #requests > 0
+    end),
+    true,
+    "first request"
+  )
+  vim.api.nvim_win_set_cursor(0, { session.content.heading_anchors.target + 1, 0 })
+  vim.cmd.clearjumps()
+  vim.cmd "normal! m'"
+  preview.toggle()
+  requests = {}
+  vim.o.background = "light"
+  vim.wait(50)
+  vim.cmd.normal { args = { vim.keycode "<C-o>" }, bang = true }
+  assert_eq(
+    vim.wait(1000, function()
+      return vim.tbl_contains(requests, light)
+    end),
+    true,
+    "new request"
+  )
+  assert_eq(vim.tbl_contains(requests, dark), false, "no stale download during BufEnter")
+  local original = preview.build_content
+  preview.build_content = function(...)
+    local content = original(...)
+    preview.build_content = original
+    -- A terminal probe can deliver an OptionSet before an outer build returns.
+    vim.o.background = "dark"
+    vim.wait(50)
+    return content
+  end
+  session:rebuild()
+  assert_eq(session.content.image_placements[1].src_url, dark, "outer build cannot overwrite the new selection")
+  image.set_download_fn(nil)
 end)
 
 print(string.format("\npicture_test: %d passed, %d failed", pass_count, fail_count))

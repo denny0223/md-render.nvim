@@ -308,15 +308,24 @@ function M.setup_inline_code_highlight()
   vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = fg, bg = bg, default = true })
 end
 
--- Run after the colorscheme and user ColorScheme callbacks have defined their
--- groups, then rebuild layouts using those defaults and explicit overrides.
-vim.api.nvim_create_autocmd("ColorScheme", {
+-- A background change can also reload the colorscheme. Rebuild once after both.
+local pending_theme
+local function refresh_theme()
+  if pending_theme then return end
+  pending_theme = true
+  vim.schedule(function()
+    pending_theme = false
+    M.setup_highlights()
+    local preview = package.loaded["md-render.preview"]
+    if preview then preview.rebuild_visible() end
+  end)
+end
+
+vim.api.nvim_create_autocmd("ColorScheme", { callback = refresh_theme })
+vim.api.nvim_create_autocmd("OptionSet", {
+  pattern = "background",
   callback = function()
-    vim.schedule(function()
-      M.setup_highlights()
-      local preview = package.loaded["md-render.preview"]
-      if preview then preview.rebuild_visible() end
-    end)
+    if vim.v.option_new ~= vim.v.option_old then refresh_theme() end
   end,
 })
 

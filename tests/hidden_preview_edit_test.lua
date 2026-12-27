@@ -6,6 +6,8 @@ for _, case in ipairs {
   "auto icon style",
   "tab width",
   "theme jump",
+  "picture jump",
+  "resized picture jump",
   "snapshot",
   "escape",
   "cancel",
@@ -41,7 +43,10 @@ for _, case in ipairs {
       vim.o.hidden, vim.o.swapfile = true, false
       local api = vim.api
       local preview = require "md-render.preview"
-      if case == "layout inputs" then
+      if case:find("picture jump") then
+        vim.o.background = "dark"
+        require("md-render.image")._set_kitty_supported(false)
+      elseif case == "layout inputs" then
         image_path = vim.fn.tempname() .. ".png"
         rules = {{key_prefix="ABC", url_template="https://old.test/<num>"}}
         require("md-render.image")._set_kitty_supported(false)
@@ -63,6 +68,9 @@ for _, case in ipairs {
           lines = {"# Prefix", "", body, "", "Start `aaa\tbbbb` end", "", "# Target"}
         elseif case == "theme jump" then
           lines[3] = string.rep("· ", 90)
+        elseif case:find("picture jump") then
+          lines[3] = 'See <picture><source media="(prefers-color-scheme: light)" srcset="'
+            .. string.rep("long-", 60) .. 'light.png"><img src="dark.png"></picture>'
         elseif case == "auto icon style" then
           lines = {"# Prefix", "", body, "", "See ![[probe.png]] here", "", "# Target", "", "- [x] 離線更新"}
         elseif case == "locale and icons" then
@@ -117,6 +125,19 @@ for _, case in ipairs {
       case,
       check_layout
     )
+    if case:find "picture jump" then
+      if case == "resized picture jump" then lua [[vim.cmd.vsplit(); vim.cmd.wincmd("p")]] end
+      lua [[vim.o.background="light"]]
+      type_keys "<C-o>"
+      assert(
+        vim.wait(2000, function()
+          return lua [[return vim.api.nvim_get_current_buf()==renders.buf and renders.content.heading_anchors.target+1 > initial_row]]
+        end),
+        "hidden picture did not reflow"
+      )
+      assert(lua [[return vim.fn.getline("."):find("Target") ~= nil]], "picture reflow moved the jump target")
+      return
+    end
     if case == "theme jump" then
       lua [[vim.o.ambiwidth="double"; vim.cmd.colorscheme("default")]]
       type_keys "<C-o>"

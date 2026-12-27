@@ -255,6 +255,21 @@ function M.html_target(tag)
   end
 end
 
+--- Resolve HTML entities in the source, keeping the standalone caption literal.
+function M.html_image(tag)
+  local src = M.html_target(tag)
+  if not src then return end
+  local alt, quoted = M.html_attribute(tag, "alt")
+  if src:find("&", 1, true) then
+    local is_url = require("md-render.image").is_url
+    if is_url(src) then
+      local decoded = require("md-render.character_references").decode(src, true)
+      if is_url(decoded) then src = decoded end
+    end
+  end
+  return src, quoted and alt or nil
+end
+
 --- First byte after a valid destination (angle delimiters included).
 function M.destination_end(text, start)
   local pos = start
@@ -720,29 +735,25 @@ local TEXT_ELEMENTS = {
   xmp = true,
 }
 
---- Keep breaks inside link labels, but never in destinations or image descriptions.
---- Raw HTML cells have no Markdown label resolver or Markdown escapes.
-function M.table_breaks(text, ref_links, source_label)
-  local ranges = {}
-  if not text:find "</?[bB][rR][%s/>]" then return ranges end
+--- Visit real elements outside raw text, Markdown destinations and image descriptions.
+function M.each_html_element(text, parsed, callback)
   local text_element
   local function visit(first, last, token)
     local name, closing = M.html_name(token)
     if text_element then
       if closing and name == text_element then text_element = nil end
-    elseif name == "br" then
-      ranges[#ranges + 1] = { start = first, finish = last }
     elseif not closing and TEXT_ELEMENTS[name] then
       text_element = name
+    else
+      callback(first, last, token, name, closing)
     end
   end
-  if not source_label then
+  if not parsed then
     for first, last, token in M.html_tags(text) do
       visit(first, last, token)
     end
-    return ranges
+    return
   end
-  local parsed = scan(text, ref_links, nil, source_label)
   local i = 1
   for _, range in ipairs(parsed.standard_ranges) do
     if range.html then
@@ -754,6 +765,17 @@ function M.table_breaks(text, ref_links, source_label)
       end
     end
   end
+end
+
+--- Keep breaks inside link labels, but never in destinations or image descriptions.
+--- Raw HTML cells have no Markdown label resolver or Markdown escapes.
+function M.table_breaks(text, ref_links, source_label)
+  local ranges = {}
+  if not text:find "</?[bB][rR][%s/>]" then return ranges end
+  local parsed = source_label and scan(text, ref_links, nil, source_label)
+  M.each_html_element(text, parsed, function(first, last, _, name)
+    if name == "br" then ranges[#ranges + 1] = { start = first, finish = last } end
+  end)
   return ranges
 end
 

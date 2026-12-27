@@ -50,13 +50,14 @@ end
 --- This does not parse Markdown constructs or revisit emitted characters, so
 --- \&amp; stays &amp; and &#92;&#42; becomes a literal backslash followed by *.
 ---@param text string
+---@param raw_html? boolean preserve backslashes in HTML attributes
 ---@return string
-function M.decode(text)
+function M.decode(text, raw_html)
   local out, i = {}, 1
   while i <= #text do
     local char = text:sub(i, i)
     local next_char = text:sub(i + 1, i + 1)
-    if char == "\\" and next_char:match "[!-~]" and not next_char:match "%w" then
+    if not raw_html and char == "\\" and next_char:match "[!-~]" and not next_char:match "%w" then
       out[#out + 1] = next_char
       i = i + 2
     else

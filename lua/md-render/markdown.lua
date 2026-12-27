@@ -1461,11 +1461,11 @@ local HTML_TAG_HIGHLIGHTS = {
 }
 
 --- Source-byte ownership shared by inline presentation and document display readers.
-function Markdown.html_literal_ranges(text, raw_html, ref_links)
+function Markdown.html_literal_ranges(text, raw_html, ref_links, parsed)
   if not text:find("<", 1, true) then return {} end
   local tokens = inline.html_tags(text)
   if not raw_html then
-    local ranges, index = inline.scan(text, ref_links).standard_ranges, 0
+    local ranges, index = (parsed or inline.scan(text, ref_links)).standard_ranges, 0
     tokens = function()
       repeat
         index = index + 1

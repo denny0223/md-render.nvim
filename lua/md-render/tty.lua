@@ -246,56 +246,74 @@ function M.get_tty_path()
   return _tty_path
 end
 
+-- vim.wait processes other conversions and redraws. A nested caller must
+-- observe the reply itself, not wait for the outer call to return.
+local pending = {}
+
+function M.cancel_request(payload)
+  local request = pending[payload]
+  if request then
+    pending[payload] = nil
+    request.cancelled = true
+    pcall(vim.api.nvim_del_autocmd, request.id)
+  end
+end
+
+--- Ask via TermResponse, also available on Neovim 0.12.
+---@generic T
+---@param payload string
+---@param match fun(resp: string): T?
+---@param timeout? integer
+---@return T?
+---@return boolean? cancelled
+function M.request(payload, match, timeout)
+  if #vim.api.nvim_list_uis() == 0 or type(vim.api.nvim_ui_send) ~= "function" then return end
+  local request = pending[payload]
+  if not request then
+    request = {}
+    local ok, id = pcall(vim.api.nvim_create_autocmd, "TermResponse", {
+      nested = true,
+      callback = function(ev)
+        local resp = type(ev.data) == "table" and ev.data.sequence or ev.data
+        if type(resp) == "string" then request.answer = match(resp) end
+        return request.answer ~= nil
+      end,
+    })
+    if not ok then return nil end
+    request.id = id
+    pending[payload] = request
+    if not pcall(vim.api.nvim_ui_send, payload) then request.failed = true end
+  end
+  vim.wait(timeout or 250, function()
+    return request.answer ~= nil or request.failed or request.cancelled
+  end, 5)
+  if pending[payload] == request then
+    pending[payload] = nil
+    pcall(vim.api.nvim_del_autocmd, request.id)
+  end
+  if request.cancelled then return nil, true end
+  return request.answer
+end
+
 --- Ask the terminal directly, including over SSH without local environment hints.
---- Returns nil when the terminal stays silent, which is treated as "no".
----
---- Implemented directly on `TermResponse` + `nvim_ui_send` rather than through
---- `vim.tty.request`, which does not exist before Neovim 0.13 — on 0.12
---- `vim.tty` only carries `query`. Depending on it made the whole feature a
---- silent no-op on the oldest Neovim this plugin supports.
 ---@return integer[]?
 function M.kitty_version()
   if _kitty_version ~= nil then return _kitty_version or nil end
   if #vim.api.nvim_list_uis() == 0 then return nil end
-  if type(vim.api.nvim_ui_send) ~= "function" then return nil end
-
-  local result = nil
-  local ok_au, id = pcall(vim.api.nvim_create_autocmd, "TermResponse", {
-    nested = true,
-    callback = function(ev)
-      -- `ev.data` is a table carrying `sequence` on 0.12 and 0.13; accept a
-      -- bare string too in case that ever changes back.
-      local resp = ev.data
-      if type(resp) == "table" then resp = resp.sequence end
-      if type(resp) ~= "string" then return end
-
-      local major, minor = resp:match "kitty%((%d+)%.(%d+)"
-      if major then
-        result = { tonumber(major), tonumber(minor) }
-        return true
-      end
-      -- Some other terminal answered XTVERSION. Do not retry, do not guess.
-      if resp:match "^\27P>|" then
-        result = false
-        return true
-      end
-      -- Anything else is an unrelated response (cursor position, colours, the
-      -- primary device attributes that follow); keep listening.
-    end,
-  })
-  if not ok_au then return nil end
-
-  vim.api.nvim_ui_send "\27[>0q"
-  vim.wait(1000, function()
-    return result ~= nil
-  end, 10)
-  pcall(vim.api.nvim_del_autocmd, id)
-  _kitty_version = result or false
+  local version, cancelled = M.request("\27[>0q", function(resp)
+    local major, minor = resp:match "kitty%((%d+)%.(%d+)"
+    if major then return { tonumber(major), tonumber(minor) } end
+    if resp:match "^\27P>|" then return false end
+  end, 1000)
+  if not cancelled then _kitty_version = version or false end
   return _kitty_version or nil
 end
 
 --- Clear cached state (e.g. after :restart or for testing).
 function M.reset()
+  for payload in pairs(pending) do
+    M.cancel_request(payload)
+  end
   _tty_path = nil
   _tty_detected = false
   _kitty_version = nil

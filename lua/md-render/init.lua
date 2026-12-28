@@ -91,6 +91,32 @@ local function global_highlights()
   end
 end
 
+--- What `set_derived` last gave each group, as `nvim_get_hl` returns it.
+---@type table<string, vim.api.keyset.get_hl_info>
+local derived = {}
+
+--- Remember only defaults that we installed. A pre-existing definition wins.
+---@param name string
+---@param hl vim.api.keyset.highlight
+local function set_derived(name, hl)
+  local before = vim.api.nvim_get_hl(0, { name = name, create = false })
+  M.display_utils.set_inline_default(name, hl)
+  local current = vim.api.nvim_get_hl(0, { name = name, create = false })
+  if not vim.deep_equal(before, current) then derived[name] = current end
+end
+
+-- Clear the old palette together so dependent colors cannot mistake a stale
+-- tint for an explicit background. A default link can survive :highlight clear.
+local function clear_derived()
+  for name, previous in pairs(derived) do
+    local current = vim.api.nvim_get_hl(0, { name = name, create = false })
+    -- Changing 'background' can strip the default flag without changing colors.
+    current.default, previous.default = nil, nil
+    if vim.deep_equal(current, previous) then vim.cmd.highlight("clear", name) end
+  end
+  derived = {}
+end
+
 --- Set up heading highlight groups (MdRenderH1..MdRenderH6).
 --- All attributes from `@markup.heading.<level>.markdown` are carried over
 --- (including `bg`, `italic`, `underline`, etc.) so colorschemes that paint
@@ -104,9 +130,9 @@ local function setup_heading_highlights(highlight)
     local ts_hl = highlight(ts_name)
     if ts_hl.fg or ts_hl.bg then
       ts_hl.bold = true
-      M.display_utils.set_inline_default(hl_name, ts_hl)
+      set_derived(hl_name, ts_hl)
     else
-      M.display_utils.set_inline_default(hl_name, { link = "Title" })
+      set_derived(hl_name, { link = "Title" })
     end
   end
 end
@@ -149,7 +175,7 @@ local function container_colors(palette, label, override, tint, purple)
   end
   local fg, bg = candidate(palette.base)
   local normal = palette.normal
-  local original = { bg = bg, default = true }
+  local original = { bg = bg }
   if not palette.styles or next(override) or contrast(normal.fg, bg) >= 3 then return fg, original end
 
   local new_fg, new_bg = candidate(normal.bg)
@@ -167,7 +193,7 @@ local function container_colors(palette, label, override, tint, purple)
   elseif contrast(new_fg, new_bg) < math.min(contrast(fg, bg), 4.5) then
     return fg, original
   end
-  return new_fg, { fg = normal.fg, bg = new_bg, default = true }
+  return new_fg, { fg = normal.fg, bg = new_bg }
 end
 
 -- Set fixed label colors first. Only IMPORTANT and EXAMPLE depend on their
@@ -186,12 +212,12 @@ local function setup_container_highlights(highlight, only)
       -- An explicit background fixes the label before inline styles borrow it.
       local bg = highlight(background).bg
       if bg then
-        vim.api.nvim_set_hl(0, group, { fg = alert_purple(nil, bg, tint), bold = true, default = true })
+        set_derived(group, { fg = alert_purple(nil, bg, tint), bold = true })
         return
       end
       purple_tints[group:lower()] = tint
     else
-      vim.api.nvim_set_hl(0, group, { fg = tint, bold = not bar, default = true })
+      set_derived(group, { fg = tint, bold = not bar })
     end
 
     pending[#pending + 1] = function(palette, mode)
@@ -210,8 +236,8 @@ local function setup_container_highlights(highlight, only)
         end
       end
       local fg, bg = container_colors(palette, label, override, accent, choose_purple)
-      if purple then vim.api.nvim_set_hl(0, group, { fg = fg, bold = true, default = true }) end
-      vim.api.nvim_set_hl(0, background, bg)
+      if purple then set_derived(group, { fg = fg, bold = true }) end
+      set_derived(background, bg)
       return true
     end
   end
@@ -265,7 +291,7 @@ function M.setup_highlights()
   local fallback = highlight "DiagnosticInfo"
   link_hl.fg, link_hl.ctermfg = link_hl.fg or fallback.fg, link_hl.ctermfg or fallback.ctermfg
   link_hl.link = nil
-  set_inline("MdRenderLink", link_hl)
+  set_derived("MdRenderLink", link_hl)
   vim.api.nvim_set_hl(0, "MdRenderLinkUnderline", { underline = true, default = true })
   set_inline("MdRenderLinkAnchor", { link = "DiagnosticHint" })
   set_inline("MdRenderLinkObsidian", { link = "Special" })
@@ -290,7 +316,7 @@ function M.setup_image_placeholder_highlight()
   local normal_bg = highlight("NormalFloat").bg or highlight("Normal").bg or 0x1e1e2e
   local fg = highlight("Comment").fg or 0x888888
   local bg = blend_color(fg, normal_bg, 0.12)
-  vim.api.nvim_set_hl(0, "MdRenderImagePlaceholder", { fg = fg, bg = bg, default = true })
+  set_derived("MdRenderImagePlaceholder", { fg = fg, bg = bg })
 end
 
 --- Keep String's color and a distinct background even inside a heading.
@@ -305,7 +331,7 @@ function M.setup_inline_code_highlight()
     local candidate = blend_color(tint, normal, 0.15)
     if contrast(fg, candidate) >= 3 then bg = candidate end
   end
-  vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = fg, bg = bg, default = true })
+  set_derived("MdRenderInlineCode", { fg = fg, bg = bg })
 end
 
 -- A background change can also reload the colorscheme. Rebuild once after both.
@@ -315,7 +341,10 @@ local function refresh_theme()
   pending_theme = true
   vim.schedule(function()
     pending_theme = false
+    clear_derived()
     M.setup_highlights()
+    local size = package.loaded["md-render.text_size"]
+    if size then size.reset_sgr_cache() end
     local preview = package.loaded["md-render.preview"]
     if preview then preview.rebuild_visible() end
   end)

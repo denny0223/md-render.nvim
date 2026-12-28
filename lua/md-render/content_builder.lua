@@ -264,6 +264,7 @@ local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
 local html_block = require "md-render.html_block"
 local inline = require "md-render.inline"
+local inline_html = require "md-render.inline_html"
 local SourceMap = require "md-render.source_map"
 
 local wrap_words = wrap_mod.wrap_words
@@ -1091,7 +1092,7 @@ function ContentBuilder:add_markdown_line(
       autolinks,
       ref_links,
       footnote_map,
-      nil,
+      block_context and block_context.inline_only,
       block_context,
       source_lines and #source_lines > 1
     )
@@ -3457,6 +3458,27 @@ function ContentBuilder:render_document(lines, opts)
       end
       index = index + 1
     end
+    -- A raw paragraph can start and finish on different physical rows.
+    -- Only a complete pair with text on the opening row can be joined.
+    local start = group.sources[1]
+    local first = source_origins[start]
+    local tag, body = html_opening(group.lines[1], "p")
+    if tag and body:find "%S" and not first.list_column and #first.quote_columns == 0 and not next(literal_ranges) then
+      local _, close = html_closing("p", #group.lines[1] - #body + 1)
+      if close then
+        local last = 1
+        while source_starts[last + 1] and source_starts[last + 1] <= close do
+          last = last + 1
+        end
+        local text = html:sub(1, (source_starts[last + 1] or #html + 2) - 2)
+        first.html_parts = inline_html.split(text, group.sources, inline.html_tags(text), true)
+        if first.html_parts then
+          for row = 2, last do
+            source_origins[group.sources[row]].html_part_hidden = true
+          end
+        end
+      end
+    end
     local text, highlights, links = markdown.render_html(html)
     local rows = vim.split(text, "\n", { plain = true })
     local starts, offset = {}, 0
@@ -4100,7 +4122,9 @@ function ContentBuilder:render_document(lines, opts)
       render_figure_caption(figure_indent, figure_width)
       in_figure, figure_owner = false, nil
     end
-    if origin.picture_hidden or html_heading_rows[src_indices[src_idx]] then goto continue end
+    if origin.picture_hidden or origin.html_part_hidden or html_heading_rows[src_indices[src_idx]] then
+      goto continue
+    end
     local quoted_content, quote_column = line, origin.column
     local quote_depth = 0
     while quoted_content:match "^>" and quote_depth < #origin.quote_columns do
@@ -5023,11 +5047,32 @@ function ContentBuilder:render_document(lines, opts)
       goto continue
     end
 
+    -- Keep raw rows with Markdown spelling or an enclosing anchor on the
+    -- original HTML path. Each standalone tag must own exactly one link.
+    local raw_images
+    local image_row = origin.html and html_rows[src_indices[src_idx]]
+    if image_row and #image_row.links > 1 and display_html and quote_depth == 0 and container_indent == "" then
+      raw_images = inline.image_line(line, nil, true)
+      if raw_images and #raw_images ~= #image_row.links then raw_images = nil end
+      for i, entry in ipairs(raw_images or {}) do
+        if entry.label_start or entry.src ~= image_row.links[i].url then
+          raw_images = nil
+          break
+        end
+      end
+    end
+
     -- Handle markdown thematic breaks (---, ***, ___, etc.)
     if
       literal_html
       or origin.html_token_continuation
-      or (origin.html and not html_image_tag(line) and not line:lower():match "^%s*<video[%s>].-</video>%s*$")
+      or (
+        origin.html
+        and not raw_images
+        and not origin.html_parts
+        and not html_image_tag(line)
+        and not line:lower():match "^%s*<video[%s>].-</video>%s*$"
+      )
     then
       if prev_was_hr and not is_blank then
         self:add_line(indent)
@@ -5406,26 +5451,58 @@ function ContentBuilder:render_document(lines, opts)
         end
       end
 
-      if not handled then
+      local paragraph = paragraph_sources[src_indices[src_idx]]
+      local parts = origin.html_parts
+      if
+        not handled
+        and paragraph
+        and display_html
+        and not is_heading
+        and not leaf_marker
+        and not origin.list_column
+        and quote_depth == 0
+        and not current_alert_type
+        and not line:find("|", 1, true)
+        and (line:find "</?[pP][%s>]" or line:find "</?[dD][iI][vV][%s>]")
+      then
+        local open
+        parts, open = inline_html.split(
+          line,
+          paragraph,
+          html_structure_tags(line, nil, inline.standard_ranges(line, ref_links), literal_ranges)
+        )
+        if open == "p" then in_p_tag = true end
+      end
+      for part_index = 1, handled and 0 or parts and #parts or 1 do
+        if parts then
+          if lines_shown + #self.lines - lines_before >= max_lines then break end
+          handled = false
+          line, paragraph = parts[part_index].text, parts[part_index].sources
+          self:set_source_line(source_line_offset + paragraph[1])
+        end
         -- Markdown media reuses the inline scanner's destination/reference ownership.
-        local img_path, img_alt, img_video, img_href
         local image_text = quote_depth == 0 and atx_content or line
-        local img_entries = not current_alert_type and inline.image_line(image_text, ref_links) or {}
-        local image_sources = #img_entries > 0 and require("md-render.source_map").new(image_text)
+        local img_entries = raw_images
+          or not current_alert_type and not origin.html and inline.image_line(image_text, ref_links, true)
+          or {}
+        local image_sources = #img_entries > 0 and SourceMap.new(image_text)
         for _, entry in ipairs(img_entries) do
           entry.path = entry.src
-          entry.alt = markdown.render(
-            image_text:sub(entry.label_start, entry.label_end),
-            nil,
-            nil,
-            ref_links,
-            nil,
-            true,
-            { semantic = true }
-          )
+          if entry.label_start then
+            entry.alt = markdown.render(
+              image_text:sub(entry.label_start, entry.label_end),
+              nil,
+              nil,
+              ref_links,
+              nil,
+              true,
+              { semantic = true }
+            )
+          end
           entry.source_row = image_sources:at(entry.start - 1)
         end
         if #img_entries == 0 and not current_alert_type then
+          local img_path, img_alt, img_video, img_href
           -- HTML img: <img src="path" alt="alt"> as sole content on line
           -- Also matches inside headings: # <img ...> or ## <img ...>
           do
@@ -5481,22 +5558,20 @@ function ContentBuilder:render_document(lines, opts)
               end
             end
           end
-        end
 
-        if img_path and img_path ~= "" then
-          local source_row = require("md-render.source_map").new(image_text):at(image_text:match "^%s*()" - 1)
-          table.insert(
-            img_entries,
-            { alt = img_alt, path = img_path, video = img_video, href = img_href, source_row = source_row }
-          )
+          if img_path and img_path ~= "" then
+            local source_row = SourceMap.new(image_text):at(image_text:match "^%s*()" - 1)
+            table.insert(
+              img_entries,
+              { alt = img_alt, path = img_path, video = img_video, href = img_href, source_row = source_row }
+            )
+          end
         end
-
         local saved_image_source = self._current_source_line
-        local image_source_rows = paragraph_sources[src_indices[src_idx]]
         for _, img_entry in ipairs(img_entries) do
           local image = require "md-render.image"
-          if img_entry.source_row and image_source_rows then
-            self:set_source_line(saved_image_source + image_source_rows[img_entry.source_row] - image_source_rows[1])
+          if img_entry.source_row and paragraph then
+            self:set_source_line(saved_image_source + paragraph[img_entry.source_row] - paragraph[1])
           end
           local image_handled = false
 
@@ -5701,7 +5776,6 @@ function ContentBuilder:render_document(lines, opts)
           if in_details and details_summary_rendered and not skip_details_body then
             text_width = math.max(1, text_width - vim.fn.strdisplaywidth "│ ")
           end
-          local paragraph = paragraph_sources[src_indices[src_idx]]
           local in_callout = current_alert_type ~= nil and line:match "^>" ~= nil
           local alert_type, fold_mod = self:add_markdown_line(
             line,
@@ -5713,6 +5787,8 @@ function ContentBuilder:render_document(lines, opts)
             footnote_map,
             paragraph,
             {
+              inline_only = parts ~= nil,
+              raw_html = origin.html_parts ~= nil,
               heading_level = setext_rank,
               list_marker = leaf_marker,
               quote_prefix = quote_prefix,
@@ -5727,6 +5803,7 @@ function ContentBuilder:render_document(lines, opts)
           local src = src_indices[src_idx]
           if
             paragraph
+            and not parts
             and #paragraph == 1
             and lines_after > lines_before
             and not in_details
@@ -5785,6 +5862,7 @@ function ContentBuilder:render_document(lines, opts)
           end
         end
       end
+      if parts then self:set_source_line(src_indices[src_idx] + source_line_offset) end
     end
 
     -- Apply │ prefix to lines rendered within <details> body

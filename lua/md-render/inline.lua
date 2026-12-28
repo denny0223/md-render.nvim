@@ -509,8 +509,15 @@ local function scan(text, refs, request, source_label, bare_url)
       finish = finish or M.html_end(text, pos, failed_html)
       if finish then
         local tag = text:sub(pos, finish)
-        local target = angle_link or M.html_target(tag)
         local tag_name, closing = M.html_name(tag)
+        local target
+        if tag_name == "img" and request and request.html_images then
+          local src, alt = M.html_image(tag)
+          target = src
+          if src and src ~= "" then images[#images + 1] = { start = pos, finish = finish, src = src, alt = alt } end
+        else
+          target = angle_link or M.html_target(tag)
+        end
         if (tag_name == "a" or tag_name == "video") and not closing and not html_closing then
           html_closing, html_source = M.html_closing_index(text)
         end
@@ -700,12 +707,13 @@ function M.scan(text, ref_links, source_label)
 end
 
 --- Existing block media layouts apply only when images are the sole content.
+---@param html_images? boolean include HTML tags alongside Markdown images
 ---@return table[]? images occurrences in original source coordinates
 ---@return table[]? attributes inclusive byte ranges omitted when measuring a single-image table cell
-function M.image_line(text, ref_links)
-  if not text:find("![", 1, true) then return end
+function M.image_line(text, ref_links, html_images)
+  if not text:find("![", 1, true) and not (html_images and text:find "<[iI][mM][gG]%s") then return end
   local attribute_ranges = text:find("{", 1, true) and {}
-  local images = scan(text, ref_links, attribute_ranges and { attributes = attribute_ranges }).images
+  local images = scan(text, ref_links, { attributes = attribute_ranges, html_images = html_images }).images
   if #images == 0 then return end
   local pos = 1
   for _, image in ipairs(images) do

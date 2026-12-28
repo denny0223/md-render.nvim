@@ -123,38 +123,7 @@ function M.getmousepos(release)
 end
 
 --- Terminal overlays must leave floating UI, including its border, to Neovim.
-function M.floating_rects(owner)
-  local own = vim.api.nvim_win_get_config(owner)
-  local own_z = own.relative ~= "" and (own.zindex or 50) or nil
-  local rects = {}
-  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(owner))) do
-    local cfg = vim.api.nvim_win_get_config(win)
-    if win ~= owner and cfg.relative ~= "" and not cfg.hide and (own_z == nil or (cfg.zindex or 50) >= own_z) then
-      local pos = vim.api.nvim_win_get_position(win)
-      local border = cfg.border
-      local t, r, b, l = 0, 0, 0, 0
-      if type(border) == "table" and #border > 0 then
-        -- Clockwise from the top-left corner; a shorter list repeats.
-        local function present(i)
-          local c = border[(i - 1) % #border + 1]
-          if type(c) == "table" then c = c[1] end
-          return c ~= nil and c ~= ""
-        end
-        t, r, b, l = present(2) and 1 or 0, present(4) and 1 or 0, present(6) and 1 or 0, present(8) and 1 or 0
-      elseif type(border) == "string" and border ~= "none" and border ~= "" then
-        t, r, b, l = 1, 1, 1, 1
-      end
-      rects[#rects + 1] = {
-        top = pos[1] + 1,
-        left = pos[2] + 1,
-        -- The API height already includes the winbar.
-        bottom = pos[1] + t + vim.api.nvim_win_get_height(win) + b,
-        right = pos[2] + l + vim.api.nvim_win_get_width(win) + r,
-      }
-    end
-  end
-  return rects
-end
+M.floating_rects = require("md-render.cover").rects
 
 function M.covered_by_float(rect, floats)
   for _, other in ipairs(floats) do
@@ -1185,6 +1154,78 @@ local function has_async_source(placement)
   return placement.mermaid_source ~= nil or placement.plantuml_source ~= nil or placement.src_url ~= nil
 end
 
+-- Only overlays in the owner's tab and over its frame can affect its images.
+-- The frame itself can move without a WinScrolled or WinResized event.
+local function cover_snapshot(state)
+  local win = state.win
+  local config = vim.api.nvim_win_get_config(win)
+  if vim.api.nvim_win_get_buf(win) ~= state.buf or config.hide then return nil end
+  local info = vim.fn.getwininfo(win)[1]
+  if not info then return nil end
+  local top, left = info.winrow, info.wincol
+  local bottom, right = top + info.height + (info.winbar or 0) - 1, left + info.width - 1
+  if config.relative ~= "" then
+    bottom, right = bottom + 2, right + 2
+  end
+  local rects = {}
+  for _, r in ipairs(M.floating_rects(win)) do
+    if r.top <= bottom and r.bottom >= top and r.left <= right and r.right >= left then rects[#rects + 1] = r end
+  end
+  return { top, left, bottom, right, info.textoff, rects = rects }
+end
+
+local float_watch_ns = vim.api.nvim_create_namespace "md_render_image_floats"
+local watchers = {}
+local pending, running, dirty = false, false, false
+
+-- A float can move without firing any autocmd, even with 'eventignore' set.
+-- Run after the grid flush and coalesce nested redraws during a graphics write.
+local function after_redraw()
+  if running then
+    dirty = true
+    return
+  end
+  if pending or not next(watchers) then return end
+  pending = true
+  vim.schedule(function()
+    pending, running = false, true
+    local seen = {}
+    for state, watch in pairs(watchers) do
+      local win = state.win
+      if
+        not state.closed
+        and vim.api.nvim_win_is_valid(win)
+        and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
+      then
+        local snapshot = seen[win] or cover_snapshot(state)
+        seen[win] = snapshot
+        if not vim.deep_equal(watch.last, snapshot) then
+          watch.last = snapshot
+          local ok, err = pcall(watch.refresh, snapshot and snapshot.rects)
+          if not ok then vim.notify("md-render: overlay redraw error: " .. tostring(err), vim.log.levels.WARN) end
+        end
+      else
+        watch.last = nil
+      end
+    end
+    running = false
+    if dirty then
+      dirty = false
+      after_redraw()
+    end
+  end)
+end
+
+function M.watch_floats(state, refresh)
+  if not refresh then
+    watchers[state] = nil
+    if not next(watchers) then vim.api.nvim_set_decoration_provider(float_watch_ns, {}) end
+    return
+  end
+  if not next(watchers) then vim.api.nvim_set_decoration_provider(float_watch_ns, { on_end = after_redraw }) end
+  watchers[state] = { last = cover_snapshot(state), refresh = refresh }
+end
+
 local function stop_timer(state, key)
   local timer = state[key]
   state[key] = nil
@@ -1233,7 +1274,9 @@ function M.setup_images(win, content, ns, opts)
       and vim.api.nvim_win_get_buf(state.win) == state.buf
   end
   local function visible()
-    return current() and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
+    return current()
+      and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
+      and not vim.api.nvim_win_get_config(state.win).hide
   end
 
   -- Let the owner publish new dimensions when native interactions are done.
@@ -1305,7 +1348,8 @@ function M.setup_images(win, content, ns, opts)
 
   -- WezTerm needs every image placed again after TUI cell writes. Clear only
   -- this preview's IDs, including the old frame before advancing an animation.
-  local function paint_images(advance)
+  local function paint_images(advance, overlays, clear_only)
+    if not clear_only then overlays = overlays or M.floating_rects(state.win) end
     image.begin_batch()
     local ok, err = pcall(function()
       for _, id in pairs(state.image_ids) do
@@ -1316,6 +1360,7 @@ function M.setup_images(win, content, ns, opts)
         if id then image.clear_placements(id) end
         if advance then anim.current = anim.current % #anim.frame_ids + 1 end
       end
+      if clear_only then return end
       for _, placement in ipairs(state.placements) do
         local anim = state.anims[placement.path]
         local id = anim and anim.frame_ids[anim.current] or state.image_ids[placement.path]
@@ -1329,7 +1374,8 @@ function M.setup_images(win, content, ns, opts)
             placement.rows,
             nil,
             placement.img_w,
-            placement.img_h
+            placement.img_h,
+            overlays
           )
         end
       end
@@ -1738,6 +1784,20 @@ function M.setup_images(win, content, ns, opts)
   state.start_anim_timer = start_anim_timer
   state.placement_near_viewport = placement_near_viewport
 
+  -- Reuse retained IDs. A moving float must not retry a failed download,
+  -- advance an animation or trigger a full redraw.
+  M.watch_floats(state, function(overlays)
+    if not overlays then
+      pause_anim_timers()
+      paint_images(false, nil, true)
+    elseif visible() then
+      image.begin_sync_update()
+      paint_images(false, overlays)
+      image.end_sync_update()
+      resume_anim_timers()
+    end
+  end)
+
   -- Ask for everything near the viewport; the semaphore decides how much of it
   -- happens at once. Off-screen placements are skipped entirely on this pass
   -- and only transmitted later via the WinScrolled-driven retry in
@@ -1920,6 +1980,7 @@ function M.cleanup_images(state)
   if state and state.snacks then return require("md-render.snacks_image").cleanup(state) end
   if not state or state.closed then return end
   state.closed = true
+  M.watch_floats(state, nil)
   local image = require "md-render.image"
 
   -- Stop placement tasks. Shared producers may still finish; their completion

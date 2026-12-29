@@ -280,11 +280,10 @@ function M.setup_highlights()
   -- Inline formatting fallbacks (many colorschemes define Bold but not Italic)
   vim.api.nvim_set_hl(0, "Bold", { bold = true, default = true })
   vim.api.nvim_set_hl(0, "Italic", { italic = true, default = true })
-  -- Obsidian ==highlight== marker
-  vim.api.nvim_set_hl(0, "MdRenderHighlight", { bg = "#3b3600", fg = "#ffec80", default = true })
-  local set_inline = M.display_utils.set_inline_default
-  set_inline("MdRenderTag", { link = "Label" })
-  set_inline("MdRenderMath", { link = "Special" })
+  -- Even fixed links and marks need their default flag for container inheritance.
+  set_derived("MdRenderHighlight", { bg = "#3b3600", fg = "#ffec80" })
+  set_derived("MdRenderTag", { link = "Label" })
+  set_derived("MdRenderMath", { link = "Special" })
   -- Keep the theme's link style, supplying only its missing foreground colors.
   local highlight = global_highlights()
   local link_hl = highlight "Underlined"
@@ -293,8 +292,8 @@ function M.setup_highlights()
   link_hl.link = nil
   set_derived("MdRenderLink", link_hl)
   vim.api.nvim_set_hl(0, "MdRenderLinkUnderline", { underline = true, default = true })
-  set_inline("MdRenderLinkAnchor", { link = "DiagnosticHint" })
-  set_inline("MdRenderLinkObsidian", { link = "Special" })
+  set_derived("MdRenderLinkAnchor", { link = "DiagnosticHint" })
+  set_derived("MdRenderLinkObsidian", { link = "Special" })
   -- MdRenderSplit shadow cursor (marks the unfocused side's matching line)
   vim.api.nvim_set_hl(0, "MdRenderShadowCursor", { link = "CursorLine", default = true })
   -- Preview float footer (status info drawn on the bottom border).

@@ -21,6 +21,9 @@ local GROUPS = {
   "MdRenderH1",
   "MdRenderAlertNote",
   "MdRenderAlertNoteBg",
+  "MdRenderAlertImportant",
+  "MdRenderAlertImportantBg",
+  "MdRenderLink",
   "MdRenderDetailsBg",
   "MdRenderDetailsBar",
   "MdRenderHighlight",
@@ -39,9 +42,16 @@ end
 
 --- Let the scheduled refresh run
 local function settle()
-  vim.wait(50, function()
-    return false
-  end, 10)
+  local done = false
+  vim.schedule(function()
+    done = true
+  end)
+  assert(
+    vim.wait(1000, function()
+      return done
+    end),
+    "theme refresh did not finish"
+  )
 end
 
 local function assert_defined(msg)
@@ -50,8 +60,25 @@ local function assert_defined(msg)
   end
 end
 
+local function check_inheritance()
+  local colors = M.display_utils.container_colors()
+  for _, name in ipairs {
+    "MdRenderH1",
+    "MdRenderTag",
+    "MdRenderMath",
+    "MdRenderLink",
+    "MdRenderLinkAnchor",
+    "MdRenderLinkObsidian",
+  } do
+    assert_true(colors[name].inherits, name .. " can still borrow its container's colors")
+  end
+  assert_true(not colors.MdRenderHighlight.paired, "the default marker keeps its original priority")
+end
+
 vim.o.background = "dark"
+vim.api.nvim_set_hl(0, "MdRenderH6", { fg = 0x445566, default = true })
 M.setup_highlights()
+check_inheritance()
 local dark = snapshot()
 assert_defined "at first"
 
@@ -61,12 +88,51 @@ vim.o.background = "light"
 settle()
 local light = snapshot()
 assert_defined "built-in, light"
-for _, name in ipairs { "MdRenderAlertNoteBg", "MdRenderDetailsBg", "MdRenderInlineCode" } do
+for _, name in ipairs {
+  "MdRenderH1",
+  "MdRenderAlertNoteBg",
+  "MdRenderAlertImportant",
+  "MdRenderAlertImportantBg",
+  "MdRenderDetailsBg",
+  "MdRenderInlineCode",
+  "MdRenderImagePlaceholder",
+  "MdRenderLink",
+} do
   assert_true(not vim.deep_equal(dark[name], light[name]), name .. " differs between dark and light")
 end
-vim.o.background = "dark"
+check_inheritance()
+for _, background in ipairs { "dark", "light", "dark" } do
+  M.setup_highlights()
+  vim.o.background = background
+  settle()
+  assert_true(vim.deep_equal(background == "dark" and dark or light, snapshot()), "repeat " .. background)
+  check_inheritance()
+  assert_true(vim.api.nvim_get_hl(0, { name = "MdRenderH6" }).fg == 0x445566, "do not claim a pre-existing default")
+end
+
+-- Ex relinks can retain the old default flag. Reopening a preview must not
+-- turn an override into a plugin-owned definition on the next switch.
+vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = 0x123456, bg = 0x654321, italic = true })
+vim.api.nvim_set_hl(0, "MdRenderAlertTip", { fg = 0xcc4400 })
+vim.api.nvim_set_hl(0, "MdRenderAlertImportantBg", { link = "Pmenu" })
+vim.cmd "hi! link MdRenderLink StatusLine"
+vim.cmd "hi! link MdRenderLinkAnchor Special"
+M.setup_highlights()
+vim.o.background = "light"
 settle()
-assert_true(vim.deep_equal(dark, snapshot()), "back to the first colors on dark")
+local code = vim.api.nvim_get_hl(0, { name = "MdRenderInlineCode" })
+assert_true(code.fg == 0x123456 and code.bg == 0x654321 and code.italic, "keep explicit attributes")
+local float = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false })
+local tip = vim.api.nvim_get_hl(0, { name = "MdRenderAlertTipBg" })
+assert_true(tip.bg == M._blend_color(0xcc4400, float.bg, 0.1), "refresh the tint of an explicit label")
+for name, link in pairs {
+  MdRenderLink = "StatusLine",
+  MdRenderLinkAnchor = "Special",
+  MdRenderAlertImportantBg = "Pmenu",
+} do
+  assert_true(vim.api.nvim_get_hl(0, { name = name }).link == link, "preserve the link for " .. name)
+end
+assert_true(not M.display_utils.container_colors().MdRenderLinkAnchor.inherits, "an explicit link stays explicit")
 
 -- A colorscheme runs :hi clear
 vim.cmd.colorscheme "habamax"

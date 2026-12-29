@@ -1,0 +1,153 @@
+-- A redraw under 'eventignore' must only touch the owner whose layout changed.
+package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/init.lua;" .. package.path
+local api = vim.api
+local image, display = require "md-render.image", require "md-render.display_utils"
+vim.env.TMUX, vim.env.TMUX_PANE, vim.env.TERM_PROGRAM = nil, nil, "kitty"
+vim.o.showtabline = 0
+image._set_kitty_supported(true)
+image._test_cell_size = { cell_w = 1, cell_h = 1 }
+local path = vim.fn.getcwd() .. "/tests/fixtures/test_4x4.png"
+local ns = api.nvim_create_namespace "image_overlay_test"
+local sent = {}
+api.nvim_ui_send = function(bytes)
+  sent[#sent + 1] = bytes
+end
+
+local function redraw()
+  sent = {}
+  vim.cmd "redraw"
+  local done = false
+  vim.schedule(function()
+    done = true
+  end)
+  assert(vim.wait(1000, function()
+    return done
+  end, 5))
+  return table.concat(sent)
+end
+
+local function setup(win)
+  local placements = {}
+  for row = 0, 8, 8 do
+    placements[#placements + 1] = { path = path, line = row, col = 0, cols = 15, rows = 7, img_w = 4, img_h = 4 }
+  end
+  local state = assert(display.setup_images(win, { image_placements = placements }, ns))
+  assert(
+    vim.wait(2000, function()
+      return state.image_ids[path]
+        and not state.redraw_timer
+        and table.concat(sent):find("a=p,i=" .. state.image_ids[path] .. ",c=", 1, true)
+    end, 5),
+    "missing initial placement"
+  )
+  return state, state.image_ids[path]
+end
+
+local buf = api.nvim_get_current_buf()
+api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn["repeat"]({ "" }, 20))
+vim.cmd "leftabove vsplit"
+local left, id = setup(api.nvim_get_current_win())
+local right, other = setup(vim.fn.win_getid(vim.fn.winnr "l"))
+assert(id ~= other)
+vim.o.eventignore = "all"
+local function float(col, buffer)
+  return api.nvim_open_win(
+    buffer or api.nvim_create_buf(false, true),
+    false,
+    {
+      relative = "editor",
+      row = 1,
+      col = col,
+      width = buffer and 25 or 4,
+      height = buffer and 16 or 2,
+      style = "minimal",
+    }
+  )
+end
+local function move(win, col)
+  api.nvim_win_set_config(win, { relative = "editor", row = 1, col = col })
+end
+
+local f = float(4)
+local bytes = redraw()
+assert(bytes:find("a=d,d=i,i=" .. id .. ",", 1, true))
+assert(not bytes:find "a=d,d=[aA]" and not bytes:find("i=" .. other .. ",", 1, true))
+assert(not bytes:find("a=t,", 1, true), "a moving overlay must reuse the upload")
+assert(select(2, bytes:gsub("a=p,i=" .. id .. ",c=", "")) == 5, "four pieces and one untouched occurrence")
+assert(redraw() == "", "the next unchanged redraw should be silent")
+move(f, 47)
+bytes = redraw()
+assert(
+  bytes:find("i=" .. other .. ",", 1, true) and bytes:find("i=" .. id .. ",", 1, true),
+  "restore left and cut right"
+)
+api.nvim_win_close(f, true)
+assert(not redraw():find("i=" .. id .. ",", 1, true), "the left split has not changed")
+
+-- The hidden preview has no reason to react to another tab's popup.
+vim.cmd "tabnew"
+redraw()
+vim.o.completeopt = "menuone,noselect"
+local menu
+vim.keymap.set("i", "<F2>", function()
+  vim.fn.complete(1, { "one", "two", "three" })
+  menu = redraw()
+  assert(vim.fn.pum_getpos().row)
+end)
+api.nvim_feedkeys(vim.keycode "i<F2><Esc>", "xt", false)
+assert(menu == "" and redraw() == "", "completion repainted a hidden tab")
+vim.cmd "tabclose"
+redraw()
+display.cleanup_images(left)
+display.cleanup_images(right)
+
+local owner = float(5, buf)
+local state, owned = setup(owner)
+move(owner, 9)
+assert(redraw():find("\27[2;10H\27_Ga=p,i=" .. owned .. ",", 1, true), "follow the owner's new screen position")
+api.nvim_win_set_config(owner, { hide = true })
+bytes = redraw()
+assert(
+  bytes:find("a=d,d=i,i=" .. owned .. ",", 1, true) and not bytes:find(",c=15,", 1, true),
+  "withdraw a hidden owner's placements"
+)
+f = float(12)
+assert(redraw() == "", "a hidden owner cannot paint under another float")
+api.nvim_win_set_config(owner, { hide = false })
+assert(redraw():find("a=p,i=" .. owned .. ",c=", 1, true), "restore the visible owner")
+api.nvim_win_close(owner, true)
+redraw()
+assert(state.closed and state.anim_timer:is_closing(), "retire orphaned placements even without WinClosed")
+api.nvim_win_close(f, true)
+assert(redraw() == "", "cleanup detached the watcher")
+-- Moving a float reuses the current frame. The next ordinary timer tick must
+-- also respect the hole, even when no further UI events arrive.
+local gif = vim.fn.getcwd() .. "/assets/demo/test_animated.gif"
+image.extract_frames_async = function(_, callback)
+  callback { path, path }
+end
+local animated = display.setup_images(api.nvim_get_current_win(), {
+  image_placements = { { path = gif, animated = true, line = 0, col = 0, cols = 15, rows = 7, img_w = 4, img_h = 4 } },
+}, ns)
+assert(vim.wait(2000, function()
+  return animated.anims[gif] and not animated.redraw_timer and animated.anim_timer:is_active()
+end, 5))
+animated.anim_timer:stop()
+local anim = animated.anims[gif]
+local frame = anim.current
+f = float(4)
+local function pieces(output, index)
+  return select(2, output:gsub("a=p,i=" .. anim.frame_ids[index] .. ",c=", ""))
+end
+assert(pieces(redraw(), frame) == 4 and anim.current == frame, "overlay changed the animation frame")
+sent = {}
+animated.start_anim_timer()
+assert(
+  vim.wait(1500, function()
+    return anim.current ~= frame and pieces(table.concat(sent), anim.current) == 4
+  end, 5),
+  "an animation frame covered the float"
+)
+display.cleanup_images(animated)
+api.nvim_win_close(f, true)
+print "Overlay ownership: split isolation, native completion, owner movement, hiding and retirement OK"

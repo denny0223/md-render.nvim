@@ -281,6 +281,25 @@ assert(state.drawn == 2 and state.entries[1].mask_ids, "hiding the float restore
 vim.api.nvim_win_set_config(popup, { hide = false })
 paint()
 assert(state.drawn == 1, "showing the float withdraws the image again")
+-- A float can also move without firing the ordinary repaint events.
+vim.o.eventignore = "all"
+vim.api.nvim_win_set_config(popup, { relative = "editor", row = 0, col = 48 })
+vim.cmd "redraw"
+assert(
+  vim.wait(1000, function()
+    return state.drawn == 2
+  end),
+  "moving the overlay did not restore the raster heading"
+)
+vim.api.nvim_win_set_config(popup, { relative = "editor", row = p.line + 1, col = p.col + 1 })
+vim.cmd "redraw"
+assert(
+  vim.wait(1000, function()
+    return state.drawn == 1
+  end),
+  "moving the overlay back did not retire the raster heading"
+)
+vim.o.eventignore = ""
 vim.api.nvim_win_close(popup, true)
 vim.api.nvim_buf_delete(popup_buf, { force = true })
 paint()

@@ -7,7 +7,8 @@ if not snacks_path or snacks_path == "" then
 end
 vim.opt.rtp:prepend(snacks_path)
 vim.opt.rtp:prepend(vim.fn.getcwd())
-vim.env.TMUX, vim.env.TMUX_PANE, vim.env.TERM_PROGRAM = nil, nil, "kitty"
+vim.env.TMUX, vim.env.TMUX_PANE = nil, nil
+vim.env.TERM_PROGRAM, vim.env.GHOSTTY_RESOURCES_DIR, vim.env.WEZTERM_EXECUTABLE = "kitty", nil, nil
 require "snacks"
 local image = require "md-render.image"
 image._set_kitty_supported(true)

@@ -1123,6 +1123,7 @@ end
 ---@field closed boolean
 ---@field redraw_timer any?
 ---@field autocmd_ids integer[]
+---@field group? integer
 
 --- Transmit all images and display them. Returns state for re-display and cleanup.
 --- `User` event fired after a full-screen repaint, so that everything else
@@ -1243,7 +1244,7 @@ end
 ---@param win integer
 ---@param content MdRender.Content
 ---@param ns integer?
----@param opts? { buf?: integer, on_ready?: fun(), build_content?: fun(): MdRender.Content, on_content_applied?: fun(content: MdRender.Content) }
+---@param opts? { buf?: integer, on_setup?: fun(state: MdRender.ImageState), on_ready?: fun(), build_content?: fun(): MdRender.Content, on_content_applied?: fun(content: MdRender.Content) }
 ---@return MdRender.ImageState?
 function M.setup_images(win, content, ns, opts)
   if win == 0 then win = vim.api.nvim_get_current_win() end
@@ -1302,6 +1303,7 @@ function M.setup_images(win, content, ns, opts)
           return
         end
         local new_content = opts.build_content()
+        if not current(revision) then return end
         local was_modifiable = vim.bo[buf].modifiable
         vim.bo[buf].modifiable = true
         vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -1811,6 +1813,9 @@ function M.setup_images(win, content, ns, opts)
     end
   end, M.cleanup_images)
 
+  -- A terminal probe during the first upload can process a picker reset.
+  if opts and opts.on_setup then opts.on_setup(state) end
+
   -- Ask for everything near the viewport; the semaphore decides how much of it
   -- happens at once. Off-screen placements are skipped entirely on this pass
   -- and only transmitted later via the WinScrolled-driven retry in
@@ -1819,10 +1824,12 @@ function M.setup_images(win, content, ns, opts)
   for _, placement in ipairs(state.placements) do
     if placement_near_viewport(placement) then process_placement(placement) end
   end
+  if state.closed then return nil end
   schedule_redraw()
 
   -- Re-display on scroll and cursor movement; clean up on window close
   local augroup = vim.api.nvim_create_augroup("md_render_images_" .. win, { clear = true })
+  state.group = augroup
   for _, event in ipairs { "WinScrolled", "CursorMoved", "CursorMovedI" } do
     local id = vim.api.nvim_create_autocmd(event, {
       group = augroup,
@@ -2029,7 +2036,7 @@ function M.cleanup_images(state)
   stop_timer(state, "redraw_timer")
 
   -- Remove autocmds
-  pcall(vim.api.nvim_del_augroup_by_name, "md_render_images_" .. state.win)
+  if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
 end
 
 return M

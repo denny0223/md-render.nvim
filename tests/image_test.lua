@@ -331,7 +331,8 @@ for _, border in ipairs { "none", "single" } do
       local top = vim.fn.screenpos(win, 1, 1).row
       local visible_rows = winbar == "" and 4 or 3
 
-      image.put_image(101, win, 2, 3, 15, 6, nil, 1500, 600)
+      -- The current window is itself a float, not a cover of its own image.
+      image.put_image(101, 0, 2, 3, 15, 6, nil, 1500, 600)
       local p = parse_params(parse_kitty_sequences(captured_output())[1].params)
       assert_match(captured_output(), "\x1b%[" .. (top + 4) .. ";%d+H", "wrapped text shifts the image down")
       assert_eq(tonumber(p.r), visible_rows, "bottom crop uses screen rows, excluding border and winbar")
@@ -365,6 +366,30 @@ for _, border in ipairs { "none", "single" } do
       p = parse_params(parse_kitty_sequences(captured_output())[1].params)
       assert_match(captured_output(), "\x1b%[" .. (top + 2) .. ";%d+H", "horizontal crop retains its visible row")
       assert_eq({ p.x, p.w, p.c }, { "200", "1300", "13" }, "horizontal crop still preserves image scale")
+
+      -- Clip all four edges to the viewport, then remove two rows and one
+      -- column of the remaining image. Screen cells exclude the gutter.
+      vim.wo[win].number = true
+      vim.fn.winrestview { topline = 4, lnum = 4, col = 20, leftcol = 5 }
+      vim.cmd "redraw!"
+      local info = vim.fn.getwininfo(win)[1]
+      local left = vim.fn.screenpos(win, 4, 6).col
+      local width, height = info.width - info.textoff - 1, info.height - 2
+      captured = {}
+      image.put_image(101, win, 2, 3, 45, 10, nil, 450, 100, {
+        { top = top, left = left, bottom = top + 1, right = left + 44 },
+        { top = top, left = left, bottom = top + 9, right = left },
+      })
+      local pieces = parse_kitty_sequences(captured_output())
+      assert_eq(#pieces, 1, "one piece remains after both covers")
+      p = parse_params(pieces[1].params)
+      assert_match(captured_output(), "\x1b%[" .. (top + 2) .. ";" .. (left + 1) .. "H", "piece starts past the gutter")
+      assert_eq({ tonumber(p.c), tonumber(p.r) }, { width, height }, "piece ends at viewport edges")
+      assert_eq(
+        { tonumber(p.x), tonumber(p.y), tonumber(p.w), tonumber(p.h) },
+        { 30, 30, width * 10, height * 10 },
+        "source pixels account for both scroll offsets and both covers"
+      )
 
       vim.api.nvim_win_close(win, true)
       vim.api.nvim_buf_delete(buf, { force = true })
@@ -414,6 +439,30 @@ end)
 -- ============================================================================
 -- put_image: crop parameter tests
 -- ============================================================================
+
+test("put_image: repeated images have distinct pieces and leave the virtual pin intact", function()
+  setup_capture()
+  local win = vim.api.nvim_get_current_win()
+  local covers = { { top = 1, left = 3, bottom = 2, right = 9 } }
+  image.put_image(717, win, 0, 0, 6, 4, nil, 1, 1, covers)
+  image.put_image(717, win, 0, 7, 6, 4, nil, 1, 1, covers)
+  local ids = {}
+  local pieces = parse_kitty_sequences(captured_output())
+  assert_eq(#pieces, 4, "each occurrence has two pieces")
+  for _, piece in ipairs(pieces) do
+    local p = parse_params(piece.params)
+    assert_eq({ p.a, p.i, p.x, p.y, p.w, p.h }, { "p", "717", "0", "0", "1", "1" }, "even tiny crops have pixels")
+    assert_true(tonumber(p.p) > 1 and not ids[p.p], "pin and all pieces have distinct IDs")
+    ids[p.p] = true
+  end
+  captured = {}
+  image.put_image(717, win, 0, 0, 6, 4, nil, 1, nil, covers)
+  assert_eq(captured_output(), "", "cannot crop without both dimensions")
+  image.put_image(717, win, 0, 0, 6, 4, nil, 1, nil, {})
+  local whole = parse_params(parse_kitty_sequences(captured_output())[1].params)
+  assert_eq({ whole.c, whole.r, whole.x, whole.p }, { "6", "4" }, "uncovered image uses the original placement")
+  teardown()
+end)
 
 test("put_image: bottom crop emits full source rectangle", function()
   setup_capture()
@@ -1384,6 +1433,27 @@ test("transmit: Ghostty re-reads the image when it needs direct data", function(
     image.delete_image(id)
   end)
   assert_match(out, "a=t,.-t=d,m=0;.-a=T,.-t=d,m=0;", "both upload and placement carry bytes")
+end)
+
+test("transmit: Ghostty over SSH re-uploads only the largest uncovered piece", function()
+  local path, data = fake_png(100)
+  local out, asked = with_terminal(function() end, function()
+    vim.env.TERM_PROGRAM, vim.env.SSH_TTY = "ghostty", "/dev/pts/1"
+    local id = assert(image.transmit_image(path))
+    local win = vim.api.nvim_get_current_win()
+    local covers = { { top = 2, left = 1, bottom = 2, right = 4 } }
+    image.put_image(id, win, 0, 0, 4, 4, nil, 40, 40, covers)
+    os.remove(path)
+    image.put_image(id, win, 0, 0, 4, 4, nil, 40, 40, covers)
+    image.delete_image(id)
+  end)
+  local seqs = parse_kitty_sequences(out)
+  assert_eq(#asked, 0, "no file query over SSH")
+  assert_eq(#seqs, 3, "one upload, one placement, one deletion even after the file disappears")
+  local p = parse_params(seqs[2].params)
+  assert_eq({ p.a, p.t, p.c, p.r }, { "T", "d", "4", "2" }, "place only the larger lower piece")
+  assert_eq({ p.x, p.y, p.w, p.h }, { "0", "20", "40", "20" }, "re-upload carries the complete source crop")
+  assert_eq(vim.base64.decode(seqs[2].payload), data, "placement includes PNG data")
 end)
 
 test("transmit: a terminal that refuses files gets the data in chunks", function()

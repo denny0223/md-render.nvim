@@ -38,6 +38,7 @@ The complete [reference manual](doc/md-render.txt), including the library API, i
 - **Callouts & folds** — GitHub and Obsidian alert types with colored borders, icons, and folding you can toggle by clicking or with `za` / `<CR>`
 - **Code blocks** — fenced blocks with treesitter syntax highlighting; expandable when truncated (click or `za` / `<CR>`). List numbers stay literal, and reference definitions inside the block do not define document links.
 - **Images** — local and web images (PNG, JPEG, WebP, GIF, animated GIF) displayed inline via terminal graphics protocol. `<picture>` follows Neovim’s `background` option. It uses the first URL from the first matching `srcset`, falling back to `<img>`.
+- **HTML** — In a paragraph, `<p>` and `<div>` start a new line. A `<picture>` can start mid-sentence. Images in prose appear as links with their alt text. On image-only lines, HTML and Markdown images appear in source order.
 - **Video** — local and web video (MP4, WebM, MOV, AVI, MKV, M4V) played as animated frames inline
 - **Mermaid diagrams** — rendered as images inline
 - **PlantUML diagrams** — rendered as images inline by a local renderer, or by a server you name

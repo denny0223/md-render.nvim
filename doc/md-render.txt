@@ -75,9 +75,9 @@ Features: ~
   `(prefers-color-scheme: dark)` or `(prefers-color-scheme: light)` query.
   Sources with `type` or other conditions are skipped. Without a match the
   preview uses `<img>`. Its alt text is kept in either case.
-- HTML tags inside a paragraph: `<picture>` may start in the middle of a line,
-  `<p>` and `<div>` start a new line there, and several `<img>` on one line are
-  all shown
+- In a paragraph, `<p>` and `<div>` start a new line. A `<picture>` can start
+  mid-sentence. Images in prose appear as links with their alt text. On
+  image-only lines, HTML and Markdown images appear in source order.
 - Video (MP4, WebM, MOV, AVI, MKV, M4V) played as animated frames inline
 - Mermaid diagrams rendered as images inline
 - PlantUML diagrams rendered as images inline, by a local renderer or by a

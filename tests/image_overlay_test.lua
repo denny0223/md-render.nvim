@@ -1,8 +1,9 @@
 -- A redraw under 'eventignore' must only touch the owner whose layout changed.
+vim.env.TMUX, vim.env.TMUX_PANE = nil, nil
+vim.env.TERM_PROGRAM, vim.env.GHOSTTY_RESOURCES_DIR, vim.env.WEZTERM_EXECUTABLE = "kitty", nil, nil
 package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/init.lua;" .. package.path
 local api = vim.api
 local image, display = require "md-render.image", require "md-render.display_utils"
-vim.env.TMUX, vim.env.TMUX_PANE, vim.env.TERM_PROGRAM = nil, nil, "kitty"
 vim.o.showtabline = 0
 image._set_kitty_supported(true)
 image._test_cell_size = { cell_w = 1, cell_h = 1 }

@@ -1,6 +1,8 @@
 -- Images keep clear of the floats drawn over them
 -- Run: nvim --headless -u NONE --noplugin -l tests/image_cover_test.lua
 
+vim.env.TMUX, vim.env.TMUX_PANE = nil, nil
+vim.env.TERM_PROGRAM, vim.env.GHOSTTY_RESOURCES_DIR, vim.env.WEZTERM_EXECUTABLE = "kitty", nil, nil
 package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/init.lua;" .. package.path
 
 local cover = require "md-render.cover"

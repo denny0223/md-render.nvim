@@ -165,7 +165,7 @@ In public repositories, [GitHub disables scheduled workflows after 60 days witho
 | Workflow | PR/main baseline | Weekly observation |
 | --- | --- | --- |
 | [Lint](../.github/workflows/lint.yml) | Formatting and Lua lint | — |
-| [Tests](../.github/workflows/test.yml) | Fixed minimum/reference Neovim on Ubuntu/macOS; released Fedora image and picker integrations | Minimum/stable/nightly Neovim, latest Snacks and Rawhide |
+| [Tests](../.github/workflows/test.yml) | Fixed minimum/reference Neovim on Ubuntu, released Fedora image and picker integrations | Minimum/stable/nightly Neovim on Ubuntu and macOS, latest Snacks and Rawhide |
 | [Terminal](../.github/workflows/terminal.yml) | Fixed minimum/reference Kitty and Neovim; native on/all and image headings through tmux | Broader Kitty/Neovim combinations; tmux 3.4 plain fallback on minimum Kitty/Neovim and latest Kitty/nightly Neovim |
 | [Media](../.github/workflows/media.yml) | Ubuntu's FFmpeg package, fixed FFmpeg 9.1 and locked Mermaid | Baseline FFmpeg checks plus master; locked/latest Mermaid |
 
@@ -173,7 +173,7 @@ Released Fedora follows `registry.fedoraproject.org/fedora:latest` and updated o
 
 Rawhide's Xvfb/X11/software-GL checks establish userspace behavior, not Wayland, hardware GPU, kernel, SELinux or personal desktop behavior; `ffmpeg-free` does not imply full-codec support. Representative CI runtimes, including Node, do not add plugin requirements.
 
-Tests, Media and Terminal accept `suite=baseline` or `suite=observation` on a chosen ref:
+Tests, Media and Terminal accept `suite=baseline` or `suite=observation` on a chosen ref. Manual runs of the Tests workflow cover Ubuntu and macOS with either suite. To check the fixed Neovim versions on macOS before merging, run the baseline on your branch.
 
 ```sh
 gh workflow run test.yml --ref YOUR_BRANCH -f suite=baseline

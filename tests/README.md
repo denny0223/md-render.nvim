@@ -5,8 +5,11 @@ Run commands from the repository root. The default checks need Neovim ≥ 0.12, 
 ```sh
 make -k test                       # Continue independent checks after a failure
 make tests/image_test.lua          # Run one *_test.lua file
-make lint                          # Check formatting; requires StyLua
+make lint                          # Check formatting and Lua warnings
+make -k check                      # Run lint and the default tests
 ```
+
+`make lint` and `make check` require `stylua` and `luacheck` on your `PATH`. The [pre-commit hook](../.pre-commit-config.yaml) runs only StyLua. For a formatting check alone, run `stylua --check .`. Neither tool is required for `make test`.
 
 `make test` stops at the first failed target; `make -k test` continues independent Lua and Python targets and still returns failure. Optional tools enable additional integrations; a reported skip is not evidence that an integration works. With curl installed, the Python harness also tests downloads through a temporary loopback HTTP server.
 

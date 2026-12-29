@@ -3,6 +3,7 @@
 
 package.path = vim.fn.getcwd() .. "/lua/?.lua;" .. vim.fn.getcwd() .. "/lua/?/init.lua;" .. package.path
 
+vim.env.TERM_PROGRAM, vim.env.GHOSTTY_RESOURCES_DIR = "kitty", nil
 local image = require "md-render.image"
 local uv = vim.uv or vim.loop
 

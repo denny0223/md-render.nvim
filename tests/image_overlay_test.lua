@@ -52,21 +52,27 @@ local right, other = setup(vim.fn.win_getid(vim.fn.winnr "l"))
 assert(id ~= other)
 vim.o.eventignore = "all"
 local function float(col, buffer)
-  return api.nvim_open_win(
-    buffer or api.nvim_create_buf(false, true),
-    false,
-    {
-      relative = "editor",
-      row = 1,
-      col = col,
-      width = buffer and 25 or 4,
-      height = buffer and 16 or 2,
-      style = "minimal",
-    }
-  )
+  return api.nvim_open_win(buffer or api.nvim_create_buf(false, true), false, {
+    relative = "editor",
+    row = 1,
+    col = col,
+    width = buffer and 25 or 4,
+    height = buffer and 16 or 2,
+    style = "minimal",
+  })
 end
 local function move(win, col)
   api.nvim_win_set_config(win, { relative = "editor", row = 1, col = col })
+end
+
+for _, ignored in ipairs { "CursorMoved,User", "all" } do
+  vim.o.eventignore = ignored
+  display.announce_repaint "heading_image"
+  local replay = redraw()
+  for _, target in ipairs { id, other } do
+    assert(replay:find("a=p,i=" .. target .. ",", 1, true), "restore both splits after :mode")
+  end
+  assert(redraw() == "", "replaying the erased images must settle")
 end
 
 local f = float(4)
@@ -140,7 +146,9 @@ f = float(4)
 local function pieces(output, index)
   return select(2, output:gsub("a=p,i=" .. anim.frame_ids[index] .. ",c=", ""))
 end
-assert(pieces(redraw(), frame) == 4 and anim.current == frame, "overlay changed the animation frame")
+bytes = redraw()
+assert(bytes:find("a=d,d=i,i=" .. anim.frame_ids[frame] .. ",", 1, true), "clear the uncut frame")
+assert(pieces(bytes, frame) == 4 and anim.current == frame, "overlay changed the animation frame")
 sent = {}
 animated.start_anim_timer()
 assert(
@@ -149,6 +157,7 @@ assert(
   end, 5),
   "an animation frame covered the float"
 )
+assert(table.concat(sent):find("a=d,d=i,i=" .. anim.frame_ids[frame] .. ",", 1, true), "clear the previous frame")
 display.cleanup_images(animated)
 api.nvim_win_close(f, true)
 print "Overlay ownership: split isolation, native completion, owner movement, hiding and retirement OK"

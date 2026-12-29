@@ -408,7 +408,10 @@ function M.attach(win, content)
       end
     end
   end
-  require("md-render.display_utils").watch_floats(state, function(overlays)
+  require("md-render.display_utils").watch_floats(state, function(overlays, _, damaged)
+    if damaged then
+      state.linked, state.last_layout = nil, nil
+    end
     paint(state, overlays)
   end, M.detach)
   repaint(state)

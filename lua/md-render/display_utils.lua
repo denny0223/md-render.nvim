@@ -1136,16 +1136,6 @@ end
 --- it did not perform. Announcing it turns that into a hand-off.
 M.REPAINT_EVENT = "MdRenderRepaint"
 
---- Tell the other terminal-drawing modules that the screen was just repainted.
----@param source string who repainted, so the sender can ignore its own event
-function M.announce_repaint(source)
-  pcall(vim.api.nvim_exec_autocmds, "User", {
-    pattern = M.REPAINT_EVENT,
-    modeline = false,
-    data = { source = source },
-  })
-end
-
 --- Whether a placement's image still has to be produced — rendered from its
 --- source or downloaded — before there is a file to transmit.
 ---
@@ -1191,10 +1181,10 @@ local function refresh_overlays()
         snapshot = seen[win] or cover_snapshot(win)
         seen[win] = snapshot
       end
-      if not vim.deep_equal(watch.last, snapshot) then
-        local previous = watch.last
-        watch.last = snapshot
-        watch.refresh(snapshot and snapshot.rects, previous == nil)
+      if (snapshot and watch.damaged) or not vim.deep_equal(watch.last, snapshot) then
+        local previous, damaged = watch.last, watch.damaged
+        watch.last, watch.damaged = snapshot, nil
+        watch.refresh(snapshot and snapshot.rects, previous == nil, damaged)
       end
     end
   end
@@ -1219,6 +1209,28 @@ local function after_redraw()
     end
     if not ok then vim.notify("md-render: overlay redraw error: " .. tostring(err), vim.log.levels.WARN) end
   end)
+end
+
+--- Tell the other terminal-drawing modules that the screen was just repainted.
+---@param source string who repainted, so the sender can ignore its own event
+function M.announce_repaint(source)
+  -- :mode erases placements even when 'eventignore' silences our User event.
+  if source ~= "image" and vim.o.eventignore ~= "" then
+    for _, event in ipairs(vim.opt.eventignore:get()) do
+      if event:lower() == "all" or event:lower() == "user" then
+        for _, watch in pairs(watchers) do
+          watch.damaged = true
+        end
+        after_redraw()
+        return
+      end
+    end
+  end
+  pcall(vim.api.nvim_exec_autocmds, "User", {
+    pattern = M.REPAINT_EVENT,
+    modeline = false,
+    data = { source = source },
+  })
 end
 
 -- Ordinary images and raster headings share a provider and a frame snapshot.
@@ -1872,7 +1884,7 @@ function M.setup_images(win, content, ns, opts)
       pattern = M.REPAINT_EVENT,
       callback = function(ev)
         if type(ev.data) == "table" and ev.data.source == "image" then return end
-        place_images()
+        if visible() then paint_images(false) end
       end,
     })
   )

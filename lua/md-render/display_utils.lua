@@ -1260,9 +1260,9 @@ function M.watch_floats(state, refresh, close)
   end
   if not next(watchers) then
     vim.api.nvim_set_decoration_provider(float_watch_ns, { on_end = after_redraw })
-    -- Closing the popup menu can skip both on_end and (under 'eventignore') CompleteDone.
+    -- Command-line completion and popup dismissal can skip on_end.
     vim.on_key(function()
-      if vim.fn.pumvisible() == 1 then after_redraw() end
+      if vim.fn.mode() == "c" or vim.fn.pumvisible() == 1 then after_redraw() end
     end, float_watch_ns)
   end
   watchers[state] = { last = cover_snapshot(state.win), refresh = refresh, close = close }

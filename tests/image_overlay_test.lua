@@ -107,13 +107,24 @@ vim.keymap.set("i", "<F2>", function()
   sent = {}
 end)
 api.nvim_feedkeys(vim.keycode "i<F2><C-e><Esc>", "xt", false)
-assert(menu:find("a=p,i=" .. id .. ",", 1, true), "opening completion must cut the image")
+assert(menu:match("a=p,i=" .. id .. ",c=%d+,r=%d+,x="), "opening completion must cut the image")
 assert(
   vim.wait(1000, function()
     return select(2, table.concat(sent):gsub("a=p,i=" .. id .. ",c=15,r=7", "")) == 2
   end, 5),
   "restore the image on dismissal without forcing another redraw"
 )
+
+assert(not table.concat(sent):find("i=" .. other .. ",", 1, true), "completion repainted the other split")
+
+-- Let the scheduled overlay check run before dismissing the command-line menu.
+vim.o.wildoptions, vim.o.wildmode, vim.o.pumheight = "pum", "full", vim.o.lines - 12
+sent = {}
+vim.schedule(vim.schedule_wrap(function()
+  api.nvim_input "<C-e><Esc>"
+end))
+api.nvim_feedkeys(vim.keycode ":set <Tab>", "xt!", false)
+assert(table.concat(sent):match("a=p,i=" .. id .. ",c=%d+,r=%d+,x="), "command-line completion did not cut the image")
 
 -- The hidden preview has no reason to react to another tab's popup.
 vim.cmd "tabnew"

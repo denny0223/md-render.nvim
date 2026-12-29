@@ -743,6 +743,24 @@ local TEXT_ELEMENTS = {
   xmp = true,
 }
 
+--- Track literal containers while walking one HTML source in document order.
+function M.media_literal()
+  local owner, depth
+  return function(name, closing)
+    if owner then
+      if name == owner then
+        depth = depth + (closing and -1 or 1)
+        if depth == 0 then owner = nil end
+      end
+      return true
+    end
+    if not closing and (TEXT_ELEMENTS[name] or name == "pre" or name == "code" or name == "template") then
+      owner, depth = name, 1
+      return true
+    end
+  end
+end
+
 --- Visit real elements outside raw text, Markdown destinations and image descriptions.
 function M.each_html_element(text, parsed, callback)
   local text_element

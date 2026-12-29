@@ -3219,7 +3219,13 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
         html = resolved
       end
       local first = source_origins[group.sources[1]]
-      if kind == 6 and not first.list_column and #first.quote_columns == 0 then
+      if
+        kind == 6
+        and first.column == 0
+        and not list_bases[group.sources[1]]
+        and not first.list_prefixes
+        and #first.quote_columns == 0
+      then
         local parts, last = inline_html.raw_paragraph(html, group.lines[1], group.sources)
         if parts then
           first.html_parts = parts
@@ -3260,6 +3266,7 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
         source_origins[group.sources[row]].html_summary_end = false
       end
       local row, details_closers, multiline_raw = 1, {}, false
+      local literal = inline.media_literal()
       for first, last, token in html_structure_tags(html, nil, nil, literal_ranges) do
         while starts[row + 1] and starts[row + 1] <= first do
           row = row + 1
@@ -3277,6 +3284,7 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
           multiline_raw = multiline_raw or (name and html_block.start("<" .. name .. ">", false) == 1)
         end
         local origin = source_origins[group.sources[end_row]]
+        if not literal(name, closing) and name == "img" and not closing then origin.html_image = true end
         origin.html_table_delta = origin.html_table_delta + table_depth_change(token)
         if closing and name == "summary" then origin.html_summary_end = true end
         if closing and name == "details" then details_closers[#details_closers + 1] = group.sources[row] end
@@ -4755,6 +4763,7 @@ function ContentBuilder:render_document(lines, opts)
         -- visible content so it follows the summary in both fold states.
         if is_blank then goto continue end
         render_details_summary "Details"
+        if skip_details_body then goto continue end
       end
     end
 
@@ -5038,7 +5047,7 @@ function ContentBuilder:render_document(lines, opts)
     end
 
     local raw_images
-    if origin.html and display_html and quote_depth == 0 and container_indent == "" then
+    if origin.html_image and display_html and quote_depth == 0 and container_indent == "" then
       raw_images = inline_html.image_row(line, html_rows[src_indices[src_idx]])
     end
 
@@ -5049,7 +5058,7 @@ function ContentBuilder:render_document(lines, opts)
       or (
         origin.html
         and not raw_images
-        and not html_image_tag(line)
+        and not ((origin.html_image or html_headings[src_indices[src_idx]]) and html_image_tag(line))
         and not line:lower():match "^%s*<video[%s>].-</video>%s*$"
       )
     then
@@ -5459,6 +5468,7 @@ function ContentBuilder:render_document(lines, opts)
         and not is_heading
         and not leaf_marker
         and not origin.list_column
+        and container_indent == ""
         and quote_depth == 0
         and not current_alert_type
         and paragraph_ranges

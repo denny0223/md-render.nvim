@@ -224,5 +224,79 @@ test("image rows count once toward the preview limit", function()
   )
 end)
 
+test("leading raw paragraphs retain their list containers", function()
+  assert_eq((render { "- <p>one", "  two</p>", "  tail" }), { "• <p>one", "two</p>", "tail" }, "list marker")
+  assert_eq(
+    (render { "1. <p>one", "   two</p>", "2. <p>three", "   four</p>" }),
+    { "1. <p>one", "two</p>", "2. <p>three", "four</p>" },
+    "numbered items"
+  )
+  assert_eq((render { "- first", "  <p>one", "  two</p>" }), { "• first", "<p>one", "two</p>" }, "list continuation")
+  assert_eq((render { "- first", "", "  next <p>one</p>" }), { "• first", "next <p>one</p>" }, "indented paragraph")
+end)
+
+test("a raw closing line cannot split a multiline token", function()
+  assert_eq(
+    (render { "<p>one</p><!-- secret", "body", "-->visible" }),
+    { "<p>one</p>", "visible" },
+    "comment stays hidden"
+  )
+  local _, _, content = render { "<p>one", "two</p><img", 'src="test_4x4.png" alt="actual">', "next" }
+  assert_eq(content.link_metadata[1].url, "test_4x4.png", "complete image link")
+end)
+
+test("a collapsed details block hides its first row without a summary", function()
+  local tag = '<img src="test_4x4.png" alt="hidden">'
+  for _, body in ipairs {
+    { tag },
+    { tag .. tag },
+    { "<p>" .. tag .. tag .. "</p>" },
+    {
+      "",
+      "lead <p>" .. tag .. "</p> tail",
+      "",
+    },
+  } do
+    local lines = { "<details>" }
+    vim.list_extend(lines, body)
+    lines[#lines + 1] = "</details>"
+    local text, images = render(lines)
+    assert_eq(images, {}, "no hidden images")
+    assert_eq(text, { "▶ Details" }, "only the default summary is visible")
+  end
+  local _, shown = render { "<details open>", tag .. tag, "</details>" }
+  assert_eq(shown, { "hidden", "hidden" }, "expanded body stays visible")
+end)
+
+test("literal containers never promote image rows", function()
+  local tag = '<img src="test_4x4.png" alt="literal">'
+  for _, name in ipairs { "script", "style", "pre", "textarea", "template", "code", "iframe", "title" } do
+    local first, last = "<" .. name .. ">", "</" .. name .. ">"
+    for _, lines in ipairs {
+      { first, tag, last },
+      { first, tag .. tag, last },
+      { "<div>", first, tag .. tag, last, "</div>" },
+    } do
+      local _, images = render(lines)
+      assert_eq(images, {}, "no image in " .. name)
+    end
+  end
+  local _, images =
+    render { "<div>", "<template><template></template>", tag .. tag, "</template>", tag .. tag, "</div>" }
+  assert_eq(images, { "literal", "literal" }, "resume after the outer closing tag")
+end)
+
+test("nested emphasis keeps images inline", function()
+  local tag = '<img src="test_4x4.png" alt="literal">'
+  for _, line in ipairs {
+    "lead **bold <p>" .. tag .. "</p> *inner*** tail",
+    "lead ***bold italic <p>" .. tag .. "</p> rest** end* tail",
+  } do
+    local text, images = render { line }
+    assert_eq(images, {}, "no promotion in nested emphasis")
+    assert_eq(table.concat(text):find("*", 1, true), nil, "no orphan markers")
+  end
+end)
+
 print(string.format("\ninline_html_test: %d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

@@ -24,8 +24,14 @@ local function split(text, sources, ranges, raw)
   local delimiters, cursor = {}, 1
   local function spans_break(last)
     for mark in text:sub(cursor, last):gmatch "[*_$~]+" do
-      if delimiters[mark] and delimiters[mark] ~= from then return true end
-      delimiters[mark] = not delimiters[mark] and from or nil
+      local char = mark:sub(1, 1)
+      local previous = delimiters[char]
+      if previous and previous.first ~= from then return true end
+      if previous and previous.run == mark then
+        delimiters[char] = nil
+      else
+        delimiters[char] = { first = from, run = mark }
+      end
     end
   end
 
@@ -87,7 +93,9 @@ function M.raw_paragraph(html, line, sources)
   if not close or (close <= #line and not line:find("%S", close + 1)) then return end
   local text = html:sub(1, (html:find("\n", close + 1, true) or #html + 1) - 1)
   local ranges = {}
-  for start, finish in inline.html_tags(text) do
+  for start, finish in inline.html_tags(html) do
+    if start > #text then break end
+    if finish > #text then return end
     ranges[#ranges + 1] = { start = start, finish = finish, html = true }
   end
   local parts, _, count = split(text, sources, ranges, true)

@@ -97,16 +97,27 @@ assert(
 api.nvim_win_close(f, true)
 assert(not redraw():find("i=" .. id .. ",", 1, true), "the left split has not changed")
 
--- The hidden preview has no reason to react to another tab's popup.
-vim.cmd "tabnew"
-redraw()
+-- Cancelling completion can dismiss the popup without a grid redraw.
 vim.o.completeopt = "menuone,noselect"
 local menu
 vim.keymap.set("i", "<F2>", function()
   vim.fn.complete(1, { "one", "two", "three" })
   menu = redraw()
   assert(vim.fn.pum_getpos().row)
+  sent = {}
 end)
+api.nvim_feedkeys(vim.keycode "i<F2><C-e><Esc>", "xt", false)
+assert(menu:find("a=p,i=" .. id .. ",", 1, true), "opening completion must cut the image")
+assert(
+  vim.wait(1000, function()
+    return select(2, table.concat(sent):gsub("a=p,i=" .. id .. ",c=15,r=7", "")) == 2
+  end, 5),
+  "restore the image on dismissal without forcing another redraw"
+)
+
+-- The hidden preview has no reason to react to another tab's popup.
+vim.cmd "tabnew"
+redraw()
 api.nvim_feedkeys(vim.keycode "i<F2><Esc>", "xt", false)
 assert(menu == "" and redraw() == "", "completion repainted a hidden tab")
 vim.cmd "tabclose"

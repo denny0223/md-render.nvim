@@ -1303,6 +1303,41 @@ function M.setup_images(win, content, ns, opts)
     return p_end >= topline - LAZY_PADDING and p_start < topline + win_height + LAZY_PADDING
   end
 
+  -- WezTerm needs every image placed again after TUI cell writes. Clear only
+  -- this preview's IDs, including the old frame before advancing an animation.
+  local function paint_images(advance)
+    image.begin_batch()
+    local ok, err = pcall(function()
+      for _, id in pairs(state.image_ids) do
+        image.clear_placements(id)
+      end
+      for _, anim in pairs(state.anims) do
+        local id = anim.frame_ids[anim.current]
+        if id then image.clear_placements(id) end
+        if advance then anim.current = anim.current % #anim.frame_ids + 1 end
+      end
+      for _, placement in ipairs(state.placements) do
+        local anim = state.anims[placement.path]
+        local id = anim and anim.frame_ids[anim.current] or state.image_ids[placement.path]
+        if id then
+          image.put_image(
+            id,
+            state.win,
+            placement.line,
+            placement.col,
+            placement.cols,
+            placement.rows,
+            nil,
+            placement.img_w,
+            placement.img_h
+          )
+        end
+      end
+    end)
+    image.flush_batch()
+    if not ok then vim.notify("md-render: image redraw error: " .. tostring(err), vim.log.levels.WARN) end
+  end
+
   local function place_images()
     if not visible() then return end
 
@@ -1333,57 +1368,7 @@ function M.setup_images(win, content, ns, opts)
       end
     end
 
-    -- Batch all image placement commands into a single term_write to
-    -- avoid per-image TTY open/close overhead and ensure atomicity.
-    image.begin_batch()
-    local ok, err = pcall(function()
-      -- Clear existing placements before re-placing.
-      for _, id in pairs(state.image_ids) do
-        image.clear_placements(id)
-      end
-      -- Clear only the currently displayed animation frame (not all frames).
-      -- Previous frames have no active placement, so clearing them is unnecessary.
-      for _, anim in pairs(state.anims) do
-        local current_id = anim.frame_ids[anim.current]
-        if current_id then image.clear_placements(current_id) end
-      end
-      for _, placement in ipairs(state.placements) do
-        local anim = state.anims[placement.path]
-        if anim then
-          local id = anim.frame_ids[anim.current]
-          if id then
-            image.put_image(
-              id,
-              state.win,
-              placement.line,
-              placement.col,
-              placement.cols,
-              placement.rows,
-              nil,
-              placement.img_w,
-              placement.img_h
-            )
-          end
-        else
-          local id = state.image_ids[placement.path]
-          if id then
-            image.put_image(
-              id,
-              state.win,
-              placement.line,
-              placement.col,
-              placement.cols,
-              placement.rows,
-              nil,
-              placement.img_w,
-              placement.img_h
-            )
-          end
-        end
-      end
-    end)
-    image.flush_batch()
-    if not ok then vim.notify("md-render: image redraw error: " .. tostring(err), vim.log.levels.WARN) end
+    paint_images(false)
   end
 
   -- Single shared animation timer for all animated images.
@@ -1422,55 +1407,7 @@ function M.setup_images(win, content, ns, opts)
           anim_timer:stop()
           return
         end
-        image.begin_batch()
-        local ok, err = pcall(function()
-          -- WezTerm needs every image re-placed after TUI cell writes. Clear
-          -- this state's old placements first so repeated puts cannot stack.
-          for _, id in pairs(state.image_ids) do
-            image.clear_placements(id)
-          end
-          for _, anim in pairs(state.anims) do
-            local prev_id = anim.frame_ids[anim.current]
-            if prev_id then image.clear_placements(prev_id) end
-            anim.current = anim.current % #anim.frame_ids + 1
-          end
-          for _, placement in ipairs(state.placements) do
-            local anim = state.anims[placement.path]
-            if anim then
-              local id = anim.frame_ids[anim.current]
-              if id then
-                image.put_image(
-                  id,
-                  state.win,
-                  placement.line,
-                  placement.col,
-                  placement.cols,
-                  placement.rows,
-                  nil,
-                  placement.img_w,
-                  placement.img_h
-                )
-              end
-            else
-              local id = state.image_ids[placement.path]
-              if id then
-                image.put_image(
-                  id,
-                  state.win,
-                  placement.line,
-                  placement.col,
-                  placement.cols,
-                  placement.rows,
-                  nil,
-                  placement.img_w,
-                  placement.img_h
-                )
-              end
-            end
-          end
-        end)
-        image.flush_batch()
-        if not ok then vim.notify("md-render: animation error: " .. tostring(err), vim.log.levels.WARN) end
+        paint_images(true)
       end)
     )
   end

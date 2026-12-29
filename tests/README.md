@@ -130,6 +130,8 @@ xvfb-run -a --server-args="-screen 0 2400x1800x24" python3 tests/tmux_terminal_t
 
 These inspect terminal state for native sizes, complete CJK text, wrapped headings, cursor/search/Visual feedback, links and disabling scaling. Tmux checks also cover pane geometry, focus/popups, redraw, copy mode, passthrough changes, detach/reattach and cleanup. Terminal text/OSC 66 state does not prove actual pixels; use `--images` or visual checks for those.
 
+With the native `kitty` backend, open two Markdown documents with large inline images in separate preview windows. Move a bordered float across one image, then close it. From an adjacent source window, open a built-in completion menu wide enough to overlap the preview. Check that the overlay stays readable, uncovered parts stay aligned, and the other preview keeps its image. After closing the overlay, compare both images with their original positions. In Ghostty, expect only the largest uncovered part during retransmission.
+
 Useful tmux driver options:
 
 - `--output-on-failure DIR`: retain the original error, completed checks, versions, input, terminal/Neovim state and best-effort screenshots. Use a new or empty directory; it cannot be combined with `--output`.

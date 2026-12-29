@@ -107,6 +107,10 @@ md-render.nvim 是 Neovim 的 Markdown 渲染引擎，能將 Markdown 原始文�
 動畫和影片可能占用大量頻寬。GUI 可透過 CSI 16t 回報字元格尺寸，並在
 拒絕檔案傳輸後直接接收圖片資料。
 
+浮動視窗或補全選單遮住文件中的圖片時，原生後端只顯示未遮住的部分。
+若 Ghostty 需要重新傳送圖片，則只顯示其中最大的一塊。無法取得尺寸的
+圖片會暫時隱藏。移開或關閉視窗或選單後，圖片會恢復顯示。
+
                                                           *md-render-health*
 安裝後重新啟動 Neovim，先用 :MdRender demo 載入外掛（包含延遲載入設定），
 再用 :checkhealth md-render 檢查圖片後端、工具、標題狀態與快取位置。

@@ -2433,6 +2433,7 @@ end
 ---@param img_w? integer  source image width in pixels (for cropping)
 ---@param img_h? integer  source image height in pixels (for cropping)
 ---@param overlays? MdRender.Rect[]  screen rectangles shared by all placements in this redraw
+---@return MdRender.Rect?  viewport bounds, including portions hidden by overlays
 function M.put_image(image_id, win, row, col, display_cols, display_rows, anim_path, img_w, img_h, overlays)
   if not M.supports_kitty() then return end
   -- Resolve the current window so a floating owner never covers itself.
@@ -2567,10 +2568,10 @@ function M.put_image(image_id, win, row, col, display_cols, display_rows, anim_p
     right = screen_col + display_cols - 1,
   }
   local pieces = cover.subtract(whole, overlays or cover.rects(win))
-  if #pieces == 0 then return end
+  if #pieces == 0 then return whole end
   local cut = #pieces > 1 or not vim.deep_equal(pieces[1], whole)
   -- A piece can only be cut out of an image whose size is known.
-  if cut and not (img_w and img_h and img_w > 0 and img_h > 0) then return end
+  if cut and not (img_w and img_h and img_w > 0 and img_h > 0) then return whole end
 
   local img_path = anim_path or (is_ghostty() and _image_paths[image_id] or nil)
   if img_path and #pieces > 1 then
@@ -2620,7 +2621,7 @@ function M.put_image(image_id, win, row, col, display_cols, display_rows, anim_p
         "f",
         needs_direct()
       )
-      if not message then return end
+      if not message then return whole end
     else
       message = string.format("\x1b_Ga=p,i=%d,c=%d,r=%d%s,C=1,q=2\x1b\\", image_id, cols, rows, params)
     end
@@ -2630,6 +2631,7 @@ function M.put_image(image_id, win, row, col, display_cols, display_rows, anim_p
     term_write(message)
     term_write "\x1b[u"
   end
+  return whole
 end
 
 --- Delete all placements for an image but keep the transmitted data.

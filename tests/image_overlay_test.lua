@@ -82,6 +82,12 @@ assert(not bytes:find "a=d,d=[aA]" and not bytes:find("i=" .. other .. ",", 1, t
 assert(not bytes:find("a=t,", 1, true), "a moving overlay must reuse the upload")
 assert(select(2, bytes:gsub("a=p,i=" .. id .. ",c=", "")) == 5, "four pieces and one untouched occurrence")
 assert(redraw() == "", "the next unchanged redraw should be silent")
+local away = float(20)
+assert(redraw() == "", "a second float outside the images must not replay them")
+move(away, 25)
+assert(redraw() == "", "an unrelated move in the same split must be silent")
+api.nvim_win_close(away, true)
+assert(redraw() == "")
 move(f, 47)
 bytes = redraw()
 assert(

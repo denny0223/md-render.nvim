@@ -1116,6 +1116,7 @@ end
 
 ---@class MdRender.ImageState
 ---@field placements MdRender.ImagePlacement[]
+---@field image_rects? MdRender.Rect[]  last on-screen bounds before cutting holes
 ---@field image_ids table<string, integer>  path -> Kitty image ID (transmitted)
 ---@field anims table<string, MdRender.AnimState>  path -> animation state
 ---@field tasks table<MdRender.ImagePlacement, vim.async.Task>  work started per placement
@@ -1166,6 +1167,18 @@ local float_watch_ns = vim.api.nvim_create_namespace "md_render_image_floats"
 local watchers = {}
 local pending, running, dirty = false, false, false
 
+-- Ghostty can resend the entire PNG over SSH on a placement update.
+-- Ignore moves outside the images, even if another overlay still covers one.
+local function affects_images(previous, snapshot, bounds)
+  if not bounds or not previous or not snapshot or not vim.deep_equal(previous.frame, snapshot.frame) then
+    return true
+  end
+  local function hits_image(rect)
+    return M.covered_by_float(rect, bounds)
+  end
+  return not vim.deep_equal(vim.tbl_filter(hits_image, previous.rects), vim.tbl_filter(hits_image, snapshot.rects))
+end
+
 local function refresh_overlays()
   local seen = {}
   for state, watch in pairs(watchers) do
@@ -1184,7 +1197,9 @@ local function refresh_overlays()
       if (snapshot and watch.damaged) or not vim.deep_equal(watch.last, snapshot) then
         local previous, damaged = watch.last, watch.damaged
         watch.last, watch.damaged = snapshot, nil
-        watch.refresh(snapshot and snapshot.rects, previous == nil, damaged)
+        if damaged or affects_images(previous, snapshot, state.image_rects) then
+          watch.refresh(snapshot and snapshot.rects, previous == nil, damaged)
+        end
       end
     end
   end
@@ -1383,12 +1398,13 @@ function M.setup_images(win, content, ns, opts)
         if id then image.clear_placements(id) end
         if advance then anim.current = anim.current % #anim.frame_ids + 1 end
       end
+      state.image_rects = {}
       if clear_only then return end
       for _, placement in ipairs(state.placements) do
         local anim = state.anims[placement.path]
         local id = anim and anim.frame_ids[anim.current] or state.image_ids[placement.path]
         if id then
-          image.put_image(
+          state.image_rects[#state.image_rects + 1] = image.put_image(
             id,
             state.win,
             placement.line,

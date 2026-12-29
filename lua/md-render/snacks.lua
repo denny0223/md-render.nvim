@@ -1,4 +1,5 @@
 local M = {}
+local owner_ns = vim.api.nvim_create_namespace ""
 
 --- Build a minimal content object to display a single image/video file.
 ---@param filepath string
@@ -11,7 +12,7 @@ local function build_image_content(filepath, winid)
   local img_w, img_h = image.image_dimensions(filepath)
   local is_video = not img_w and (image.is_video_file(filepath) or image.is_video_content(filepath))
 
-  if not img_w and not is_video then return nil end
+  if (not img_w and not is_video) or not vim.api.nvim_win_is_valid(winid) then return nil end
 
   local win_width = require("md-render.display_utils").usable_win_width(winid)
   local win_height = vim.api.nvim_win_get_height(winid)
@@ -28,6 +29,7 @@ local function build_image_content(filepath, winid)
   local filename = filepath:match "([^/]+)$" or filepath
   local header = "  " .. filename
   if img_w and img_h then header = header .. "  (" .. img_w .. "×" .. img_h .. ")" end
+  if not vim.api.nvim_win_is_valid(winid) then return nil end
   header = vim.api.nvim_buf_call(vim.api.nvim_win_get_buf(winid), function()
     return require("md-render.wrap").truncate(header, win_width)
   end)
@@ -74,12 +76,6 @@ function M.preview(opts)
   opts = opts or {}
   local ns = vim.api.nvim_create_namespace(opts.namespace or "md_render_snacks")
 
-  ---@type MdRender.ImageState?
-  local image_state = nil
-  local last_render = nil
-  local cleanup_autocmd_id = nil
-  local cleanup_win = nil
-
   local function render_key(ctx, path)
     return {
       path = path,
@@ -91,72 +87,112 @@ function M.preview(opts)
     }
   end
 
-  local function cleanup_images()
-    if image_state then
-      require("md-render.display_utils").cleanup_images(image_state)
-      image_state = nil
-    end
+  local function clear_render(state)
+    local render = state.md_render
+    if not render then return end
+    state.md_render = nil
+    if render.images then require("md-render.display_utils").cleanup_images(render.images) end
   end
 
-  local function ensure_win_cleanup(winid)
-    if cleanup_win == winid then return end
-    if cleanup_autocmd_id then pcall(vim.api.nvim_del_autocmd, cleanup_autocmd_id) end
-    cleanup_win = winid
-    cleanup_autocmd_id = vim.api.nvim_create_autocmd("WinClosed", {
-      pattern = tostring(winid),
-      once = true,
-      callback = function()
-        cleanup_images()
-        last_render = nil
-        cleanup_autocmd_id = nil
-        cleanup_win = nil
+  -- A reset clears our mark. Custom previews can replace the lines without
+  -- resetting first, so also check which item owns the scratch buffer.
+  local function start_render(state, ctx, path)
+    local buf, preview = ctx.buf, ctx.preview
+    local render = {
+      key = render_key(ctx, path),
+      item = preview.item,
+      mark = vim.api.nvim_buf_set_extmark(buf, owner_ns, 0, 0, {}),
+    }
+    state.md_render = render
+    if state.md_render_buf ~= buf then
+      state.md_render_buf = buf
+      -- A loaded file replaces the scratch buffer instead of resetting it.
+      vim.api.nvim_create_autocmd("BufWinLeave", {
+        buffer = buf,
+        callback = function()
+          if state.md_render_buf ~= buf then return true end
+          clear_render(state)
+        end,
+      })
+      vim.api.nvim_buf_attach(buf, false, {
+        on_lines = function()
+          if state.md_render_buf ~= buf then return true end
+          local active = state.md_render
+          if not active then return end
+          if
+            preview.item ~= active.item or not vim.api.nvim_buf_get_extmark_by_id(buf, owner_ns, active.mark, {})[1]
+          then
+            clear_render(state)
+          end
+        end,
+        on_detach = function()
+          if state.md_render_buf == buf then
+            state.md_render_buf = nil
+            clear_render(state)
+          end
+        end,
+      })
+    end
+    return render
+  end
+
+  local function setup_images(state, render, content, build_content)
+    local display = require "md-render.display_utils"
+    render.images = display.setup_images(render.key.win, content, ns, {
+      buf = render.key.buf,
+      build_content = build_content,
+      on_setup = function(images)
+        if state.md_render ~= render then return display.cleanup_images(images) end
+        render.images = images
       end,
     })
   end
 
   ---@param ctx snacks.picker.preview.ctx
   return function(ctx)
+    -- A globally configured previewer can serve more than one picker.
+    local state = ctx.preview.state or ctx.preview
+    local last_render = state.md_render
     local path = Snacks.picker.util.path(ctx.item)
     if not path then
-      cleanup_images()
-      last_render = nil
+      clear_render(state)
       return require("snacks.picker.preview").file(ctx)
     end
 
     local is_markdown = path:match "%.md$" or path:match "%.markdown$"
     local display_utils = require "md-render.display_utils"
     local file_changed = not last_render or not vim.deep_equal(last_render.key, render_key(ctx, path))
+    -- Another grep hit can reuse the same render and its pending downloads.
+    if not file_changed then last_render.item = ctx.preview.item end
 
     if not is_markdown then
-      -- Try to display as image/video
-      local img_content = build_image_content(path, ctx.win)
+      -- A capability query can process another selection before we reset.
+      local selected, win = ctx.preview.item, ctx.win
+      local img_content = build_image_content(path, win)
+      if ctx.preview.item ~= selected or ctx.win ~= win or not vim.api.nvim_win_is_valid(win) then return end
       if img_content then
         if file_changed then
-          cleanup_images()
-          last_render = nil
+          clear_render(state)
           ctx.preview:reset()
           ctx.preview:set_title(vim.fn.fnamemodify(path, ":t"))
           ctx.preview:minimal()
           vim.bo[ctx.buf].modifiable = true
           display_utils.apply_content_to_buffer(ctx.buf, ns, img_content)
           vim.bo[ctx.buf].modifiable = false
-          ensure_win_cleanup(ctx.win)
-          image_state = display_utils.setup_images(ctx.win, img_content, ns)
-          last_render = { key = render_key(ctx, path) }
+          local render = start_render(state, ctx, path)
+          setup_images(state, render, img_content)
         end
         return
       end
 
       -- Fall back to snacks' default file previewer
-      cleanup_images()
-      last_render = nil
+      clear_render(state)
       return require("snacks.picker.preview").file(ctx)
     end
 
     -- Snacks resets the scratch buffer on layout changes, even for the same file.
     if file_changed then
-      cleanup_images()
-      last_render = nil
+      clear_render(state)
 
       local stat = vim.uv.fs_stat(path)
       local max_size = ctx.picker.opts.previewers.file.max_size or (1024 * 1024)
@@ -188,30 +224,27 @@ function M.preview(opts)
       -- text_scale = false: nothing here paints OSC 66 runs, and a scaled
       -- heading reserves a rendered row whether or not it is ever painted.
       local build_opts = { max_width = max_width, buf_dir = vim.fn.fnamemodify(path, ":p:h"), text_scale = false }
-      local content = vim.api.nvim_buf_call(ctx.buf, function()
-        return preview_mod.build_content(lines, build_opts)
-      end)
+      last_render = start_render(state, ctx, path)
+      local buf = ctx.buf
+      local function build_content()
+        return vim.api.nvim_buf_call(buf, function()
+          return preview_mod.build_content(lines, build_opts)
+        end)
+      end
+      local content = build_content()
+      if state.md_render ~= last_render then return end
 
       vim.bo[ctx.buf].modifiable = true
       display_utils.apply_content_to_buffer(ctx.buf, ns, content)
       vim.bo[ctx.buf].modifiable = false
 
-      ensure_win_cleanup(ctx.win)
-      image_state = display_utils.setup_images(ctx.win, content, ns, {
-        buf = ctx.buf,
-        build_content = function()
-          return vim.api.nvim_buf_call(ctx.buf, function()
-            return preview_mod.build_content(lines, build_opts)
-          end)
-        end,
-      })
-      last_render = {
-        key = render_key(ctx, path),
-        source_line_map = content.source_line_map,
-        preferred_source_rows = content.preferred_source_rows,
-        heading_positions = content.heading_positions,
-        footnote_rows = content.footnote_rows,
-      }
+      last_render.source_line_map = content.source_line_map
+      last_render.preferred_source_rows = content.preferred_source_rows
+      last_render.heading_positions = content.heading_positions
+      last_render.footnote_rows = content.footnote_rows
+      setup_images(state, last_render, content, build_content)
+      if state.md_render ~= last_render then return end
+      last_render.key = render_key(ctx, path)
     end
 
     -- Scroll to matched source line (always, even for same file with different position)

@@ -197,6 +197,7 @@ function M.update(state, content)
         state.opts.on_ready()
       elseif state.opts.build_content then
         local fresh = state.opts.build_content()
+        if not current() then return end
         local display = require "md-render.display_utils"
         local modifiable = vim.bo[state.buf].modifiable
         vim.bo[state.buf].modifiable = true

@@ -2,6 +2,8 @@ local UrlHover = require "md-render.url_hover"
 local Links = require "md-render.links"
 local async = require "md-render.async"
 
+local cover = require "md-render.cover"
+
 local M = {}
 
 --- Text-area width after number, sign, fold and status columns.
@@ -123,38 +125,7 @@ function M.getmousepos(release)
 end
 
 --- Terminal overlays must leave floating UI, including its border, to Neovim.
-function M.floating_rects(owner)
-  local own = vim.api.nvim_win_get_config(owner)
-  local own_z = own.relative ~= "" and (own.zindex or 50) or nil
-  local rects = {}
-  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(owner))) do
-    local cfg = vim.api.nvim_win_get_config(win)
-    if win ~= owner and cfg.relative ~= "" and not cfg.hide and (own_z == nil or (cfg.zindex or 50) >= own_z) then
-      local pos = vim.api.nvim_win_get_position(win)
-      local border = cfg.border
-      local t, r, b, l = 0, 0, 0, 0
-      if type(border) == "table" and #border > 0 then
-        -- Clockwise from the top-left corner; a shorter list repeats.
-        local function present(i)
-          local c = border[(i - 1) % #border + 1]
-          if type(c) == "table" then c = c[1] end
-          return c ~= nil and c ~= ""
-        end
-        t, r, b, l = present(2) and 1 or 0, present(4) and 1 or 0, present(6) and 1 or 0, present(8) and 1 or 0
-      elseif type(border) == "string" and border ~= "none" and border ~= "" then
-        t, r, b, l = 1, 1, 1, 1
-      end
-      rects[#rects + 1] = {
-        top = pos[1] + 1,
-        left = pos[2] + 1,
-        -- The API height already includes the winbar.
-        bottom = pos[1] + t + vim.api.nvim_win_get_height(win) + b,
-        right = pos[2] + l + vim.api.nvim_win_get_width(win) + r,
-      }
-    end
-  end
-  return rects
-end
+M.floating_rects = cover.rects
 
 function M.covered_by_float(rect, floats)
   for _, other in ipairs(floats) do
@@ -1145,6 +1116,7 @@ end
 
 ---@class MdRender.ImageState
 ---@field placements MdRender.ImagePlacement[]
+---@field image_rects? MdRender.Rect[]  last on-screen bounds before cutting holes
 ---@field image_ids table<string, integer>  path -> Kitty image ID (transmitted)
 ---@field anims table<string, MdRender.AnimState>  path -> animation state
 ---@field tasks table<MdRender.ImagePlacement, vim.async.Task>  work started per placement
@@ -1152,6 +1124,7 @@ end
 ---@field closed boolean
 ---@field redraw_timer any?
 ---@field autocmd_ids integer[]
+---@field group? integer
 
 --- Transmit all images and display them. Returns state for re-display and cleanup.
 --- `User` event fired after a full-screen repaint, so that everything else
@@ -1164,16 +1137,6 @@ end
 --- it did not perform. Announcing it turns that into a hand-off.
 M.REPAINT_EVENT = "MdRenderRepaint"
 
---- Tell the other terminal-drawing modules that the screen was just repainted.
----@param source string who repainted, so the sender can ignore its own event
-function M.announce_repaint(source)
-  pcall(vim.api.nvim_exec_autocmds, "User", {
-    pattern = M.REPAINT_EVENT,
-    modeline = false,
-    data = { source = source },
-  })
-end
-
 --- Whether a placement's image still has to be produced — rendered from its
 --- source or downloaded — before there is a file to transmit.
 ---
@@ -1183,6 +1146,126 @@ end
 ---@return boolean
 local function has_async_source(placement)
   return placement.mermaid_source ~= nil or placement.plantuml_source ~= nil or placement.src_url ~= nil
+end
+
+-- Only overlays in the owner's tab and over its frame can affect its images.
+-- The frame itself can move without a WinScrolled or WinResized event.
+local function cover_snapshot(win)
+  local config = vim.api.nvim_win_get_config(win)
+  if config.hide then return nil end
+  local frame = cover.frame_rect(win, config)
+  local rects = {}
+  for _, r in ipairs(M.floating_rects(win)) do
+    if r.top <= frame.bottom and r.bottom >= frame.top and r.left <= frame.right and r.right >= frame.left then
+      rects[#rects + 1] = r
+    end
+  end
+  return { frame = frame, rects = rects }
+end
+
+local float_watch_ns = vim.api.nvim_create_namespace "md_render_image_floats"
+local watchers = {}
+local pending, running, dirty = false, false, false
+
+-- Ghostty can resend the entire PNG over SSH on a placement update.
+-- Ignore moves outside the images, even if another overlay still covers one.
+local function affects_images(previous, snapshot, bounds)
+  if not bounds or not previous or not snapshot or not vim.deep_equal(previous.frame, snapshot.frame) then
+    return true
+  end
+  local function hits_image(rect)
+    return M.covered_by_float(rect, bounds)
+  end
+  return not vim.deep_equal(vim.tbl_filter(hits_image, previous.rects), vim.tbl_filter(hits_image, snapshot.rects))
+end
+
+local function refresh_overlays()
+  local seen = {}
+  for state, watch in pairs(watchers) do
+    local win = state.win
+    if not vim.api.nvim_win_is_valid(win) then
+      -- WinClosed itself can be suppressed by 'eventignore'.
+      watch.close(state)
+    elseif vim.api.nvim_win_get_tabpage(win) ~= vim.api.nvim_get_current_tabpage() then
+      watch.last = nil
+    elseif not state.closed then
+      local snapshot
+      if vim.api.nvim_win_get_buf(win) == state.buf then
+        snapshot = seen[win] or cover_snapshot(win)
+        seen[win] = snapshot
+      end
+      if (snapshot and watch.damaged) or not vim.deep_equal(watch.last, snapshot) then
+        local previous, damaged = watch.last, watch.damaged
+        watch.last, watch.damaged = snapshot, nil
+        if damaged or affects_images(previous, snapshot, state.image_rects) then
+          watch.refresh(snapshot and snapshot.rects, previous == nil, damaged)
+        end
+      end
+    end
+  end
+end
+
+-- A float can move without firing any autocmd. Run after the grid flush and
+-- coalesce nested redraws during a graphics write.
+local function after_redraw()
+  if running then
+    dirty = true
+    return
+  end
+  if pending or not next(watchers) then return end
+  pending = true
+  vim.schedule(function()
+    pending, running = false, true
+    local ok, err = pcall(refresh_overlays)
+    running = false
+    if dirty then
+      dirty = false
+      after_redraw()
+    end
+    if not ok then vim.notify("md-render: overlay redraw error: " .. tostring(err), vim.log.levels.WARN) end
+  end)
+end
+
+--- Tell the other terminal-drawing modules that the screen was just repainted.
+---@param source string who repainted, so the sender can ignore its own event
+function M.announce_repaint(source)
+  -- :mode erases placements even when 'eventignore' silences our User event.
+  if source ~= "image" and vim.o.eventignore ~= "" then
+    for _, event in ipairs(vim.opt.eventignore:get()) do
+      if event:lower() == "all" or event:lower() == "user" then
+        for _, watch in pairs(watchers) do
+          watch.damaged = true
+        end
+        after_redraw()
+        return
+      end
+    end
+  end
+  pcall(vim.api.nvim_exec_autocmds, "User", {
+    pattern = M.REPAINT_EVENT,
+    modeline = false,
+    data = { source = source },
+  })
+end
+
+-- Ordinary images and raster headings share a provider and a frame snapshot.
+function M.watch_floats(state, refresh, close)
+  if not refresh then
+    watchers[state] = nil
+    if not next(watchers) then
+      vim.api.nvim_set_decoration_provider(float_watch_ns, {})
+      vim.on_key(nil, float_watch_ns)
+    end
+    return
+  end
+  if not next(watchers) then
+    vim.api.nvim_set_decoration_provider(float_watch_ns, { on_end = after_redraw })
+    -- Command-line completion and popup dismissal can skip on_end.
+    vim.on_key(function()
+      if vim.fn.mode() == "c" or vim.fn.pumvisible() == 1 then after_redraw() end
+    end, float_watch_ns)
+  end
+  watchers[state] = { last = cover_snapshot(state.win), refresh = refresh, close = close }
 end
 
 local function stop_timer(state, key)
@@ -1197,9 +1280,10 @@ end
 ---@param win integer
 ---@param content MdRender.Content
 ---@param ns integer?
----@param opts? { buf?: integer, on_ready?: fun(), build_content?: fun(): MdRender.Content, on_content_applied?: fun(content: MdRender.Content) }
+---@param opts? { buf?: integer, on_setup?: fun(state: MdRender.ImageState), on_ready?: fun(), build_content?: fun(): MdRender.Content, on_content_applied?: fun(content: MdRender.Content) }
 ---@return MdRender.ImageState?
 function M.setup_images(win, content, ns, opts)
+  if win == 0 then win = vim.api.nvim_get_current_win() end
   if not content.image_placements or #content.image_placements == 0 then return nil end
 
   local image = require "md-render.image"
@@ -1233,7 +1317,9 @@ function M.setup_images(win, content, ns, opts)
       and vim.api.nvim_win_get_buf(state.win) == state.buf
   end
   local function visible()
-    return current() and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
+    return current()
+      and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
+      and not vim.api.nvim_win_get_config(state.win).hide
   end
 
   -- Let the owner publish new dimensions when native interactions are done.
@@ -1253,6 +1339,7 @@ function M.setup_images(win, content, ns, opts)
           return
         end
         local new_content = opts.build_content()
+        if not current(revision) then return end
         local was_modifiable = vim.bo[buf].modifiable
         vim.bo[buf].modifiable = true
         vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -1303,6 +1390,49 @@ function M.setup_images(win, content, ns, opts)
     return p_end >= topline - LAZY_PADDING and p_start < topline + win_height + LAZY_PADDING
   end
 
+  -- WezTerm needs every image placed again after TUI cell writes. Clear only
+  -- this preview's IDs, including the old frame before advancing an animation.
+  local function paint_images(advance, overlays, clear_only)
+    if not next(state.image_ids) and not next(state.anims) then return end
+    local sync = overlays ~= nil
+    if not clear_only then overlays = overlays or M.floating_rects(state.win) end
+    image.begin_batch()
+    if sync then image.begin_sync_update() end
+    local ok, err = pcall(function()
+      for _, id in pairs(state.image_ids) do
+        image.clear_placements(id)
+      end
+      for _, anim in pairs(state.anims) do
+        local id = anim.frame_ids[anim.current]
+        if id then image.clear_placements(id) end
+        if advance then anim.current = anim.current % #anim.frame_ids + 1 end
+      end
+      state.image_rects = {}
+      if clear_only then return end
+      for _, placement in ipairs(state.placements) do
+        local anim = state.anims[placement.path]
+        local id = anim and anim.frame_ids[anim.current] or state.image_ids[placement.path]
+        if id then
+          state.image_rects[#state.image_rects + 1] = image.put_image(
+            id,
+            state.win,
+            placement.line,
+            placement.col,
+            placement.cols,
+            placement.rows,
+            nil,
+            placement.img_w,
+            placement.img_h,
+            overlays
+          )
+        end
+      end
+    end)
+    if sync then image.end_sync_update() end
+    image.flush_batch()
+    if not ok then vim.notify("md-render: image redraw error: " .. tostring(err), vim.log.levels.WARN) end
+  end
+
   local function place_images()
     if not visible() then return end
 
@@ -1333,57 +1463,7 @@ function M.setup_images(win, content, ns, opts)
       end
     end
 
-    -- Batch all image placement commands into a single term_write to
-    -- avoid per-image TTY open/close overhead and ensure atomicity.
-    image.begin_batch()
-    local ok, err = pcall(function()
-      -- Clear existing placements before re-placing.
-      for _, id in pairs(state.image_ids) do
-        image.clear_placements(id)
-      end
-      -- Clear only the currently displayed animation frame (not all frames).
-      -- Previous frames have no active placement, so clearing them is unnecessary.
-      for _, anim in pairs(state.anims) do
-        local current_id = anim.frame_ids[anim.current]
-        if current_id then image.clear_placements(current_id) end
-      end
-      for _, placement in ipairs(state.placements) do
-        local anim = state.anims[placement.path]
-        if anim then
-          local id = anim.frame_ids[anim.current]
-          if id then
-            image.put_image(
-              id,
-              state.win,
-              placement.line,
-              placement.col,
-              placement.cols,
-              placement.rows,
-              nil,
-              placement.img_w,
-              placement.img_h
-            )
-          end
-        else
-          local id = state.image_ids[placement.path]
-          if id then
-            image.put_image(
-              id,
-              state.win,
-              placement.line,
-              placement.col,
-              placement.cols,
-              placement.rows,
-              nil,
-              placement.img_w,
-              placement.img_h
-            )
-          end
-        end
-      end
-    end)
-    image.flush_batch()
-    if not ok then vim.notify("md-render: image redraw error: " .. tostring(err), vim.log.levels.WARN) end
+    paint_images(false)
   end
 
   -- Single shared animation timer for all animated images.
@@ -1422,55 +1502,7 @@ function M.setup_images(win, content, ns, opts)
           anim_timer:stop()
           return
         end
-        image.begin_batch()
-        local ok, err = pcall(function()
-          -- WezTerm needs every image re-placed after TUI cell writes. Clear
-          -- this state's old placements first so repeated puts cannot stack.
-          for _, id in pairs(state.image_ids) do
-            image.clear_placements(id)
-          end
-          for _, anim in pairs(state.anims) do
-            local prev_id = anim.frame_ids[anim.current]
-            if prev_id then image.clear_placements(prev_id) end
-            anim.current = anim.current % #anim.frame_ids + 1
-          end
-          for _, placement in ipairs(state.placements) do
-            local anim = state.anims[placement.path]
-            if anim then
-              local id = anim.frame_ids[anim.current]
-              if id then
-                image.put_image(
-                  id,
-                  state.win,
-                  placement.line,
-                  placement.col,
-                  placement.cols,
-                  placement.rows,
-                  nil,
-                  placement.img_w,
-                  placement.img_h
-                )
-              end
-            else
-              local id = state.image_ids[placement.path]
-              if id then
-                image.put_image(
-                  id,
-                  state.win,
-                  placement.line,
-                  placement.col,
-                  placement.cols,
-                  placement.rows,
-                  nil,
-                  placement.img_w,
-                  placement.img_h
-                )
-              end
-            end
-          end
-        end)
-        image.flush_batch()
-        if not ok then vim.notify("md-render: animation error: " .. tostring(err), vim.log.levels.WARN) end
+        paint_images(true)
       end)
     )
   end
@@ -1801,6 +1833,26 @@ function M.setup_images(win, content, ns, opts)
   state.start_anim_timer = start_anim_timer
   state.placement_near_viewport = placement_near_viewport
 
+  -- Reuse retained IDs. A moving float must not retry a failed download,
+  -- advance an animation or trigger a full redraw.
+  M.watch_floats(state, function(overlays, restored)
+    if not overlays then
+      pause_anim_timers()
+      paint_images(false, nil, true)
+    elseif visible() then
+      if restored and not state.redraw_timer then
+        -- A hidden owner may have had no visible placements at setup.
+        place_images()
+        resume_anim_timers()
+      else
+        paint_images(false, overlays)
+      end
+    end
+  end, M.cleanup_images)
+
+  -- A terminal probe during the first upload can process a picker reset.
+  if opts and opts.on_setup then opts.on_setup(state) end
+
   -- Ask for everything near the viewport; the semaphore decides how much of it
   -- happens at once. Off-screen placements are skipped entirely on this pass
   -- and only transmitted later via the WinScrolled-driven retry in
@@ -1809,10 +1861,12 @@ function M.setup_images(win, content, ns, opts)
   for _, placement in ipairs(state.placements) do
     if placement_near_viewport(placement) then process_placement(placement) end
   end
+  if state.closed then return nil end
   schedule_redraw()
 
   -- Re-display on scroll and cursor movement; clean up on window close
   local augroup = vim.api.nvim_create_augroup("md_render_images_" .. win, { clear = true })
+  state.group = augroup
   for _, event in ipairs { "WinScrolled", "CursorMoved", "CursorMovedI" } do
     local id = vim.api.nvim_create_autocmd(event, {
       group = augroup,
@@ -1855,7 +1909,7 @@ function M.setup_images(win, content, ns, opts)
       pattern = M.REPAINT_EVENT,
       callback = function(ev)
         if type(ev.data) == "table" and ev.data.source == "image" then return end
-        place_images()
+        if visible() then paint_images(false) end
       end,
     })
   )
@@ -1983,6 +2037,7 @@ function M.cleanup_images(state)
   if state and state.snacks then return require("md-render.snacks_image").cleanup(state) end
   if not state or state.closed then return end
   state.closed = true
+  M.watch_floats(state, nil)
   local image = require "md-render.image"
 
   -- Stop placement tasks. Shared producers may still finish; their completion
@@ -2018,7 +2073,7 @@ function M.cleanup_images(state)
   stop_timer(state, "redraw_timer")
 
   -- Remove autocmds
-  pcall(vim.api.nvim_del_augroup_by_name, "md_render_images_" .. state.win)
+  if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
 end
 
 return M

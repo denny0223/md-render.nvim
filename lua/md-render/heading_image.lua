@@ -148,7 +148,7 @@ function M.highlights_changed(content)
   return false
 end
 
-local function paint(state)
+local function paint(state, overlays)
   if state.closed or not vim.api.nvim_win_is_valid(state.win) then return end
   if
     vim.api.nvim_win_get_buf(state.win) ~= state.buf
@@ -176,7 +176,7 @@ local function paint(state)
     or feedback
     or (state.tmux and require("md-render.heading_tmux").status().key ~= state.connection)
   local display = require "md-render.display_utils"
-  local overlays = display.floating_rects(state.win)
+  overlays = overlays or display.floating_rects(state.win)
   local cursor = vim.api.nvim_win_get_cursor(state.win)[1] - 1
   local cursor_col = active and vim.fn.virtcol "." - 1 or -1
   local left, right, top, bottom = require("md-render.text_size").text_area(state.win)
@@ -268,7 +268,18 @@ local function paint(state)
   for _, entry in ipairs(visible) do
     local p = entry.placement
     if not state.tmux then
-      image.put_image(entry.id, state.win, p.line, entry.col, entry.cols, p.scale, nil, entry.width, entry.height)
+      image.put_image(
+        entry.id,
+        state.win,
+        p.line,
+        entry.col,
+        entry.cols,
+        p.scale,
+        nil,
+        entry.width,
+        entry.height,
+        overlays
+      )
     end
     entry.visible = true
   end
@@ -302,6 +313,7 @@ end
 function M.detach(state)
   if not state or state.closed then return end
   state.closed = true
+  require("md-render.display_utils").watch_floats(state, nil)
   if states[state.win] == state then states[state.win] = nil end
   erase(state, true)
   vim.on_key(nil, state.key_ns)
@@ -396,6 +408,12 @@ function M.attach(win, content)
       end
     end
   end
+  require("md-render.display_utils").watch_floats(state, function(overlays, _, damaged)
+    if damaged then
+      state.linked, state.last_layout = nil, nil
+    end
+    paint(state, overlays)
+  end, M.detach)
   repaint(state)
   if state.tmux then
     vim.api.nvim_create_autocmd("User", {

@@ -117,6 +117,12 @@ data directly. Install conversion and diagram tools on the Neovim host.
 Animations and video can use substantial bandwidth. A GUI can report its
 cell size with CSI 16t and receive data directly by rejecting file transfers.
 
+When a floating window or completion menu covers an inline image, the
+native backend shows only the uncovered parts. If the backend has to resend
+the image to Ghostty, only the largest uncovered part stays visible. Images
+of unknown size disappear temporarily. Moving the window or menu away or
+closing it restores the image.
+
                                                         *md-render-health*
 After installation, restart Neovim and run :MdRender demo to load the plugin,
 including lazy-loaded setups. Run :checkhealth md-render to check the selected

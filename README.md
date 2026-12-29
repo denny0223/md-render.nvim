@@ -608,6 +608,8 @@ With the default native backend, inline image display requires a terminal suppor
 
 Over plain SSH to Kitty, the native backend sends PNG data through the terminal when `SSH_TTY` is set. Run conversion and diagram tools on the Neovim host. Animations and video can use substantial bandwidth.
 
+When a floating window or completion menu covers an inline image, the native backend shows only the uncovered parts. If the backend has to resend the image to Ghostty, only the largest uncovered part stays visible. Images of unknown size disappear temporarily. Moving the window or menu away or closing it restores the image.
+
 </details>
 
 <details>

@@ -107,11 +107,13 @@ end
 
 -- Clear the old palette together so dependent colors cannot mistake a stale
 -- tint for an explicit background. A default link can survive :highlight clear.
-local function clear_derived()
+local function clear_derived(background)
   for name, previous in pairs(derived) do
     local current = vim.api.nvim_get_hl(0, { name = name, create = false })
     -- Changing 'background' can strip the default flag without changing colors.
-    current.default, previous.default = nil, nil
+    if background then
+      current.default, previous.default = nil, nil
+    end
     if vim.deep_equal(current, previous) then vim.cmd.highlight("clear", name) end
   end
   derived = {}
@@ -335,11 +337,15 @@ end
 
 -- A background change can also reload the colorscheme. Rebuild once after both.
 local pending_theme
-local function refresh_theme()
+local function refresh_theme(event)
+  -- Drop our defaults before a scheme or a later handler can explicitly set
+  -- the same colors. A failed :colorscheme fires only ColorSchemePre.
+  clear_derived(event.event == "OptionSet")
   if pending_theme then return end
   pending_theme = true
   vim.schedule(function()
     pending_theme = false
+    -- A preview can set up interim defaults while the scheme is loading.
     clear_derived()
     M.setup_highlights()
     local size = package.loaded["md-render.text_size"]
@@ -349,11 +355,11 @@ local function refresh_theme()
   end)
 end
 
-vim.api.nvim_create_autocmd("ColorScheme", { callback = refresh_theme })
+vim.api.nvim_create_autocmd({ "ColorSchemePre", "ColorScheme" }, { callback = refresh_theme })
 vim.api.nvim_create_autocmd("OptionSet", {
   pattern = "background",
-  callback = function()
-    if vim.v.option_new ~= vim.v.option_old then refresh_theme() end
+  callback = function(event)
+    if vim.v.option_new ~= vim.v.option_old then refresh_theme(event) end
   end,
 })
 

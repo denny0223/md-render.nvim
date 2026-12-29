@@ -110,6 +110,12 @@ for _, background in ipairs { "dark", "light", "dark" } do
   assert_true(vim.api.nvim_get_hl(0, { name = "MdRenderH6" }).fg == 0x445566, "do not claim a pre-existing default")
 end
 
+-- A missing scheme fires ColorSchemePre alone.
+assert_true(not pcall(vim.cmd.colorscheme, "md_render_missing_scheme"), "the colorscheme does not exist")
+settle()
+assert_true(vim.deep_equal(dark, snapshot()), "a failed colorscheme leaves the previous palette usable")
+check_inheritance()
+
 -- Ex relinks can retain the old default flag. Reopening a preview must not
 -- turn an override into a plugin-owned definition on the next switch.
 vim.api.nvim_set_hl(0, "MdRenderInlineCode", { fg = 0x123456, bg = 0x654321, italic = true })
@@ -118,8 +124,19 @@ vim.api.nvim_set_hl(0, "MdRenderAlertImportantBg", { link = "Pmenu" })
 vim.cmd "hi! link MdRenderLink StatusLine"
 vim.cmd "hi! link MdRenderLinkAnchor Special"
 M.setup_highlights()
+vim.api.nvim_create_autocmd("OptionSet", {
+  pattern = "background",
+  once = true,
+  callback = function()
+    vim.api.nvim_set_hl(0, "MdRenderAlertNote", dark.MdRenderAlertNote)
+  end,
+})
 vim.o.background = "light"
 settle()
+assert_true(
+  vim.deep_equal(vim.api.nvim_get_hl(0, { name = "MdRenderAlertNote" }), dark.MdRenderAlertNote),
+  "a later background handler can pin the previous label color"
+)
 local code = vim.api.nvim_get_hl(0, { name = "MdRenderInlineCode" })
 assert_true(code.fg == 0x123456 and code.bg == 0x654321 and code.italic, "keep explicit attributes")
 local float = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false })
@@ -134,14 +151,44 @@ for name, link in pairs {
 end
 assert_true(not M.display_utils.container_colors().MdRenderLinkAnchor.inherits, "an explicit link stays explicit")
 
--- A colorscheme runs :hi clear
+-- An explicit color or link can be identical to our previous default.
+vim.api.nvim_create_autocmd("ColorScheme", {
+  once = true,
+  callback = function()
+    vim.api.nvim_set_hl(0, "MdRenderH1", light.MdRenderH1)
+    vim.cmd "hi! link MdRenderLinkObsidian Special"
+  end,
+})
 vim.cmd.colorscheme "habamax"
 settle()
 assert_defined "after :colorscheme"
 assert_true(
+  vim.deep_equal(vim.api.nvim_get_hl(0, { name = "MdRenderH1" }), light.MdRenderH1),
+  "a later colorscheme handler can pin the previous heading color"
+)
+assert_true(
+  vim.api.nvim_get_hl(0, { name = "MdRenderLinkObsidian" }).link == "Special"
+    and not M.display_utils.container_colors().MdRenderLinkObsidian.inherits,
+  "a matching link stays explicit"
+)
+assert_true(
   vim.api.nvim_get_hl(0, { name = "MdRenderInlineCode" }).fg
     == vim.api.nvim_get_hl(0, { name = "String", link = false }).fg,
   "the colors come from the new colorscheme"
+)
+
+-- A scheme need not run :hi clear. A preview can reopen before it finishes.
+vim.api.nvim_exec_autocmds("ColorSchemePre", { pattern = "partial" })
+vim.cmd "hi! link MdRenderLinkAnchor DiagnosticHint"
+vim.api.nvim_exec_autocmds("ColorScheme", { pattern = "partial" })
+M.setup_highlights()
+vim.api.nvim_set_hl(0, "Underlined", { fg = 0x321012 })
+settle()
+assert_true(not M.display_utils.container_colors().MdRenderLinkAnchor.inherits, "respect a scheme's explicit link")
+assert_true(vim.api.nvim_get_hl(0, { name = "MdRenderLink" }).fg == 0x321012, "refresh a partial colorscheme")
+assert_true(
+  vim.deep_equal(vim.api.nvim_get_hl(0, { name = "MdRenderH1" }), light.MdRenderH1),
+  "a partial colorscheme keeps explicit headings"
 )
 
 -- A handler registered later than ours is still seen

@@ -1425,7 +1425,10 @@ with_support(true, function()
     writes[#writes + 1] = bytes
   end
 
-  local function check(float, normal, floating, expected, cursorline)
+  local function check(float, normal, floating, expected, mode)
+    local source = vim.api.nvim_get_current_win()
+    local source_hl = vim.wo[source].winhighlight
+    local cursorline = mode == "cursorline"
     vim.api.nvim_set_hl(0, "Normal", { bg = normal })
     vim.api.nvim_set_hl(0, "NormalFloat", { bg = floating })
     local out = render({ "Intro", "", "# Title", "", "Body" }, {
@@ -1453,11 +1456,20 @@ with_support(true, function()
       text_size.paint(state)
       assert_true(writes[#writes]:find("48;2;204;51;0m\27]66;", 1, true), "the lower margin uses CursorLine")
       assert_eq(state.cursorline_peer.row, p.line, "the band covers the upper row too")
+    elseif mode == "inactive" then
+      -- Cursor sync can scroll the preview while the source has its own colors.
+      vim.wo[source].winhighlight = "Normal:CursorLine,NormalFloat:CursorLine"
+      vim.api.nvim_set_current_win(source)
+      vim.cmd "redraw!"
+      text_size.paint(state)
+      assert_eq(vim.api.nvim_get_current_win(), source, "the source keeps focus during a preview paint")
     end
     local d = state.drawn[1]
 
     writes = {}
-    vim.cmd "normal! 60Gzt"
+    vim.api.nvim_win_call(win, function()
+      vim.cmd "normal! 60Gzt"
+    end)
     vim.cmd "redraw"
     assert_eq(vim.fn.screenpos(win, p.line + 1, p.col + 1).row, 0, "the old anchor is off screen")
     local function erase(row)
@@ -1470,6 +1482,10 @@ with_support(true, function()
     )
     text_size.paint(state)
     assert_eq(state.cursorline_peer, nil, "the cursor line extension retires after a scroll")
+    if mode == "inactive" then
+      vim.wo[source].winhighlight = source_hl
+      vim.api.nvim_set_current_win(win)
+    end
     vim.cmd "normal! gg"
     text_size.paint(state)
     assert_true(writes[#writes]:find(title, 1, true), "scrolling back restores both title and heading color")
@@ -1481,10 +1497,12 @@ with_support(true, function()
     vim.api.nvim_buf_delete(buf, { force = true })
   end
 
-  check(false, 0x102030, 0x405060, "\27[0;48;2;16;32;48m", false)
-  check(true, 0x102030, 0x405060, "\27[0;48;2;64;80;96m", true)
-  check(true, 0x102030, nil, "\27[0;48;2;16;32;48m", false)
-  check(false, nil, 0x405060, "\27[0m", true)
+  check(false, 0x102030, 0x405060, "\27[0;48;2;16;32;48m")
+  check(true, 0x102030, 0x405060, "\27[0;48;2;64;80;96m", "cursorline")
+  check(true, 0x102030, nil, "\27[0;48;2;16;32;48m")
+  check(false, nil, 0x405060, "\27[0m", "cursorline")
+  check(false, 0x102030, 0x405060, "\27[0;48;2;16;32;48m", "inactive")
+  check(true, 0x102030, 0x405060, "\27[0;48;2;64;80;96m", "inactive")
   for name, hl in pairs(saved) do
     vim.api.nvim_set_hl(0, name, hl)
   end

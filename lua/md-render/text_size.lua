@@ -999,11 +999,10 @@ end
 
 --- The SGR for a cell with nothing in it.
 --- Windows with custom highlights already use plain text in visible_placements.
----@param win integer
 ---@return string
-local function background_sgr(win)
+local function background_sgr()
   local bg
-  if vim.api.nvim_win_get_config(win).relative ~= "" then
+  if vim.api.nvim_win_get_config(0).relative ~= "" then
     bg = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false }).bg
   end
   bg = bg or vim.api.nvim_get_hl(0, { name = "Normal", link = false }).bg
@@ -1063,7 +1062,9 @@ local function write_runs(state, drawn)
   end
   set_cursorline_row(state, peer)
   if #drawn == 0 then return end
-  state.erase_sgr = background_sgr(state.win)
+  -- Resolving links respects the current window's winhighlight. Capture the
+  -- preview's background here, before the redraw provider needs to erase it.
+  state.erase_sgr = vim.api.nvim_win_call(state.win, background_sgr)
   local out = {}
   for _, d in ipairs(drawn) do
     local sgr = d.sgr

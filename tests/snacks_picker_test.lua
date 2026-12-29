@@ -62,6 +62,7 @@ local function new_picker(col)
     win = win,
     state = {},
     preview = function(ctx)
+      if ctx.item.custom then return ctx.preview:set_lines { ctx.item.custom } end
       if ctx.item.preview then return require("snacks.picker.preview").preview(ctx) end
       return native(ctx)
     end,
@@ -74,6 +75,7 @@ end
 local picture, markdown = { cwd = root, file = "picture.png" }, { cwd = root, file = "local.md" }
 local remote = { cwd = root, file = "remote.md" }
 local text = { preview = { text = "Plain text", loc = false } }
+local custom = { custom = "Custom text" }
 local sibling, other = new_picker(43)
 local preview, select_item = new_picker(1)
 other(picture)
@@ -117,6 +119,10 @@ local second = show(markdown)
 select_item(text)
 wait_for_delete(second, "builtin text preview kept a Markdown image")
 check_text "Plain text"
+local previous = show(picture)
+select_item(custom)
+wait_for_delete(previous, "a custom preview kept the image after replacing the lines")
+check_text(custom.custom)
 local third = show(picture)
 local loaded = api.nvim_create_buf(false, true)
 api.nvim_buf_set_lines(loaded, 0, -1, false, { "Loaded" })
@@ -125,28 +131,42 @@ assert(preview.win.buf == loaded, "the built-in file preview did not switch buff
 wait_for_delete(third, "switching buffers left the standalone image visible")
 
 -- A late download must not reclaim a cleared scratch buffer.
-local late = start_download()
-select_item(nil)
-late(root .. "/picture.png")
-vim.wait(250)
-check_text ""
+local function finish_after_switch(item, expected)
+  local late = start_download()
+  select_item(item)
+  late(root .. "/picture.png")
+  vim.wait(250)
+  check_text(expected)
+end
+finish_after_switch(nil, "")
+finish_after_switch(custom, custom.custom)
 
 -- A capability query while rebuilding can process another picker selection.
-local interrupted = start_download()
-local renderer = require "md-render.preview"
-local build, switched = renderer.build_content, false
-renderer.build_content = function(...)
-  renderer.build_content = build
-  local content = build(...)
-  select_item(text)
-  switched = true
-  return content
+Snacks.image.terminal.detect = function(callback)
+  callback()
 end
-interrupted(root .. "/picture.png")
-wait_for(function()
-  return switched
-end, "download did not trigger a rebuild")
-check_text "Plain text"
+Snacks.image.terminal.env = function()
+  return { placeholders = true }
+end
+for _, backend in ipairs { "snacks", "kitty" } do
+  image.setup { backend = backend }
+  image._set_kitty_supported(true)
+  local interrupted = start_download()
+  local renderer = require "md-render.preview"
+  local build, switched = renderer.build_content, false
+  renderer.build_content = function(...)
+    renderer.build_content = build
+    local content = build(...)
+    select_item(text)
+    switched = true
+    return content
+  end
+  interrupted(root .. "/picture.png")
+  wait_for(function()
+    return switched
+  end, "download did not trigger a rebuild")
+  check_text "Plain text"
+end
 
 -- Standalone images probe terminal support before they reset the scratch.
 local supports = image.supports_kitty
@@ -176,6 +196,8 @@ check_text "Plain text"
 
 -- Our own redraw clears renderer extmarks but must keep the active preview.
 local complete = start_download()
+select_item { cwd = root, file = remote.file, pos = { 1, 0 } }
+assert(complete == pending, "a grep hit in the same file restarted the download")
 image.get_cached = function()
   return root .. "/picture.png"
 end
@@ -186,5 +208,25 @@ wait_for_delete(restored, "closing the picker retained its image")
 assert(shown[sibling_id], "closing the picker deleted another window's image")
 assert(not revived, "a retired picker image was placed again")
 sibling:close()
+
+-- A probe can outlive the preview window or the picker itself.
+for _, direct in ipairs { true, false } do
+  local closing, choose = new_picker(1)
+  closing.notify = function(_, message)
+    error(message)
+  end
+  image.supports_kitty = function()
+    image.supports_kitty = supports
+    if direct then
+      api.nvim_win_close(closing.win.win, true)
+    else
+      closing:close()
+    end
+    return true
+  end
+  choose(picture)
+  assert(image.supports_kitty == supports, "standalone image did not probe the terminal")
+  if direct then closing:close() end
+end
 vim.fn.delete(root, "rf")
 print "Snacks picker releases image overlays and pending rebuilds when previews change"

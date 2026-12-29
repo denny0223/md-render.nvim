@@ -12,7 +12,7 @@ local function build_image_content(filepath, winid)
   local img_w, img_h = image.image_dimensions(filepath)
   local is_video = not img_w and (image.is_video_file(filepath) or image.is_video_content(filepath))
 
-  if not img_w and not is_video then return nil end
+  if (not img_w and not is_video) or not vim.api.nvim_win_is_valid(winid) then return nil end
 
   local win_width = require("md-render.display_utils").usable_win_width(winid)
   local win_height = vim.api.nvim_win_get_height(winid)
@@ -29,6 +29,7 @@ local function build_image_content(filepath, winid)
   local filename = filepath:match "([^/]+)$" or filepath
   local header = "  " .. filename
   if img_w and img_h then header = header .. "  (" .. img_w .. "×" .. img_h .. ")" end
+  if not vim.api.nvim_win_is_valid(winid) then return nil end
   header = vim.api.nvim_buf_call(vim.api.nvim_win_get_buf(winid), function()
     return require("md-render.wrap").truncate(header, win_width)
   end)
@@ -93,12 +94,15 @@ function M.preview(opts)
     if render.images then require("md-render.display_utils").cleanup_images(render.images) end
   end
 
-  -- An empty result or a built-in preview can reset the same scratch buffer
-  -- without calling us. Snacks clears every namespace before writing its
-  -- lines. Our placeholder updates and download rebuilds keep this mark.
+  -- A reset clears our mark. Custom previews can replace the lines without
+  -- resetting first, so also check which item owns the scratch buffer.
   local function start_render(state, ctx, path)
-    local buf = ctx.buf
-    local render = { key = render_key(ctx, path), mark = vim.api.nvim_buf_set_extmark(buf, owner_ns, 0, 0, {}) }
+    local buf, preview = ctx.buf, ctx.preview
+    local render = {
+      key = render_key(ctx, path),
+      item = preview.item,
+      mark = vim.api.nvim_buf_set_extmark(buf, owner_ns, 0, 0, {}),
+    }
     state.md_render = render
     if state.md_render_buf ~= buf then
       state.md_render_buf = buf
@@ -114,7 +118,10 @@ function M.preview(opts)
         on_lines = function()
           if state.md_render_buf ~= buf then return true end
           local active = state.md_render
-          if active and not vim.api.nvim_buf_get_extmark_by_id(buf, owner_ns, active.mark, {})[1] then
+          if not active then return end
+          if
+            preview.item ~= active.item or not vim.api.nvim_buf_get_extmark_by_id(buf, owner_ns, active.mark, {})[1]
+          then
             clear_render(state)
           end
         end,
@@ -155,12 +162,14 @@ function M.preview(opts)
     local is_markdown = path:match "%.md$" or path:match "%.markdown$"
     local display_utils = require "md-render.display_utils"
     local file_changed = not last_render or not vim.deep_equal(last_render.key, render_key(ctx, path))
+    -- Another grep hit can reuse the same render and its pending downloads.
+    if not file_changed then last_render.item = ctx.preview.item end
 
     if not is_markdown then
       -- A capability query can process another selection before we reset.
-      local selected = ctx.preview.item
-      local img_content = build_image_content(path, ctx.win)
-      if ctx.preview.item ~= selected then return end
+      local selected, win = ctx.preview.item, ctx.win
+      local img_content = build_image_content(path, win)
+      if ctx.preview.item ~= selected or ctx.win ~= win or not vim.api.nvim_win_is_valid(win) then return end
       if img_content then
         if file_changed then
           clear_render(state)

@@ -71,6 +71,9 @@ md-render.nvim 是 Neovim 的 Markdown 渲染引擎，能將 Markdown 原始文�
   `(prefers-color-scheme: dark)`、`(prefers-color-scheme: light)` 的來源。
   指定 `type` 或其他條件時會繼續找下一個來源。若全都不符就使用 `<img>`
   的圖片。替代文字一律取自 `<img>`。
+- 一般段落遇到 `<p>` 或 `<div>` 會換行。`<picture>` 可以從句中開始。句中的
+  圖片會以替代文字顯示為連結。只有圖片的行會依原始順序顯示 HTML 和 Markdown
+  圖片。
 - 影片：將 MP4、WebM、MOV、AVI、MKV、M4V 轉為動畫影格，在文件中播放。
 - Mermaid 圖表：轉為圖片，直接顯示在文件中。
 - PlantUML 圖表：透過本機工具或你指定的伺服器轉為圖片，顯示在文件中。

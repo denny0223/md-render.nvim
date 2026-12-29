@@ -264,6 +264,7 @@ local icons = require "md-render.icons"
 local fence_mod = require "md-render.fence"
 local html_block = require "md-render.html_block"
 local inline = require "md-render.inline"
+local inline_html = require "md-render.inline_html"
 local SourceMap = require "md-render.source_map"
 
 local wrap_words = wrap_mod.wrap_words
@@ -1091,7 +1092,7 @@ function ContentBuilder:add_markdown_line(
       autolinks,
       ref_links,
       footnote_map,
-      nil,
+      block_context and block_context.inline_only,
       block_context,
       source_lines and #source_lines > 1
     )
@@ -3217,6 +3218,22 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
         end
         html = resolved
       end
+      local first = source_origins[group.sources[1]]
+      if
+        kind == 6
+        and first.column == 0
+        and not list_bases[group.sources[1]]
+        and not first.list_prefixes
+        and #first.quote_columns == 0
+      then
+        local parts, last = inline_html.raw_paragraph(html, group.lines[1], group.sources)
+        if parts then
+          first.html_parts = parts
+          for row = 2, last do
+            source_origins[group.sources[row]].html_part_hidden = true
+          end
+        end
+      end
     end
     local literal_ranges = Markdown.html_literal_ranges(html, true)
     local literal_index, literal_offset = 1, 1
@@ -3249,6 +3266,7 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
         source_origins[group.sources[row]].html_summary_end = false
       end
       local row, details_closers, multiline_raw = 1, {}, false
+      local literal = inline.media_literal()
       for first, last, token in html_structure_tags(html, nil, nil, literal_ranges) do
         while starts[row + 1] and starts[row + 1] <= first do
           row = row + 1
@@ -3266,6 +3284,7 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
           multiline_raw = multiline_raw or (name and html_block.start("<" .. name .. ">", false) == 1)
         end
         local origin = source_origins[group.sources[end_row]]
+        if not literal(name, closing) and name == "img" and not closing then origin.html_image = true end
         origin.html_table_delta = origin.html_table_delta + table_depth_change(token)
         if closing and name == "summary" then origin.html_summary_end = true end
         if closing and name == "details" then details_closers[#details_closers + 1] = group.sources[row] end
@@ -4100,7 +4119,9 @@ function ContentBuilder:render_document(lines, opts)
       render_figure_caption(figure_indent, figure_width)
       in_figure, figure_owner = false, nil
     end
-    if origin.picture_hidden or html_heading_rows[src_indices[src_idx]] then goto continue end
+    if origin.picture_hidden or origin.html_part_hidden or html_heading_rows[src_indices[src_idx]] then
+      goto continue
+    end
     local quoted_content, quote_column = line, origin.column
     local quote_depth = 0
     while quoted_content:match "^>" and quote_depth < #origin.quote_columns do
@@ -4443,11 +4464,12 @@ function ContentBuilder:render_document(lines, opts)
       and not origin.code
       and (html_heading_level ~= nil or (not origin.html and (setext_rank ~= nil or atx_level ~= nil)))
 
+    local paragraph_ranges
     -- Handle <details>/<summary> HTML blocks (outside code blocks)
     if structure_html or in_details_summary then
       local detail_tokens = {}
-      local owned_ranges = not origin.html and inline.standard_ranges(line, ref_links) or nil
-      for first, last, token in html_structure_tags(line, details_raw_state, owned_ranges, literal_ranges) do
+      paragraph_ranges = not origin.html and inline.standard_ranges(line, ref_links) or nil
+      for first, last, token in html_structure_tags(line, details_raw_state, paragraph_ranges, literal_ranges) do
         local name, closing = inline.html_name(token)
         if name == "details" then
           detail_tokens[#detail_tokens + 1] = { first = first, last = last, closing = closing }
@@ -4741,6 +4763,7 @@ function ContentBuilder:render_document(lines, opts)
         -- visible content so it follows the summary in both fold states.
         if is_blank then goto continue end
         render_details_summary "Details"
+        if skip_details_body then goto continue end
       end
     end
 
@@ -5023,11 +5046,21 @@ function ContentBuilder:render_document(lines, opts)
       goto continue
     end
 
+    local raw_images
+    if origin.html_image and display_html and quote_depth == 0 and container_indent == "" then
+      raw_images = inline_html.image_row(line, html_rows[src_indices[src_idx]])
+    end
+
     -- Handle markdown thematic breaks (---, ***, ___, etc.)
     if
       literal_html
       or origin.html_token_continuation
-      or (origin.html and not html_image_tag(line) and not line:lower():match "^%s*<video[%s>].-</video>%s*$")
+      or (
+        origin.html
+        and not raw_images
+        and not ((origin.html_image or html_headings[src_indices[src_idx]]) and html_image_tag(line))
+        and not line:lower():match "^%s*<video[%s>].-</video>%s*$"
+      )
     then
       if prev_was_hr and not is_blank then
         self:add_line(indent)
@@ -5044,6 +5077,26 @@ function ContentBuilder:render_document(lines, opts)
           heading_source = html_heading_source,
         })
         self.text_scale = text_scale
+        if in_details and details_summary_rendered then apply_details_body_prefix(before, #self.lines) end
+        lines_shown = lines_shown + #self.lines - before
+      elseif origin.html_parts and not skip_details_body then
+        local before = #self.lines
+        for _, part in ipairs(origin.html_parts) do
+          if lines_shown + #self.lines - before >= max_lines then break end
+          self:set_source_line(part.sources[1] + source_line_offset)
+          self:add_markdown_line(
+            part.text,
+            indent,
+            body_width(),
+            repo_base_url,
+            autolinks,
+            nil,
+            nil,
+            part.sources,
+            { raw_html = true }
+          )
+        end
+        self:set_source_line(src_indices[src_idx] + source_line_offset)
         if in_details and details_summary_rendered then apply_details_body_prefix(before, #self.lines) end
         lines_shown = lines_shown + #self.lines - before
       elseif not skip_details_body then
@@ -5406,26 +5459,67 @@ function ContentBuilder:render_document(lines, opts)
         end
       end
 
-      if not handled then
+      local paragraph = paragraph_sources[src_indices[src_idx]]
+      local parts
+      if
+        not handled
+        and paragraph
+        and display_html
+        and not is_heading
+        and not leaf_marker
+        and not origin.list_column
+        and container_indent == ""
+        and quote_depth == 0
+        and not current_alert_type
+        and paragraph_ranges
+      then
+        local open
+        parts, open = inline_html.split(line, paragraph, paragraph_ranges)
+        -- A closing tag at the start of the next line begins a raw HTML block.
+        local next_src = paragraph[#paragraph] + 1
+        local next_origin = open and source_origins[next_src]
+        if next_origin and next_origin.html == next_src then
+          local tail = inline_html.closing_tail(original_lines[next_src], open)
+          if tail then
+            if tail == "" then
+              next_origin.html_part_hidden = true
+            else
+              next_origin.html_parts = { { text = tail, sources = { next_src } } }
+            end
+          end
+        end
+      end
+      local part_count = parts and #parts or 1
+      for part_index = 1, handled and 0 or part_count do
+        if parts then
+          if lines_shown + #self.lines - lines_before >= max_lines then break end
+          handled = false
+          line, paragraph = parts[part_index].text, parts[part_index].sources
+          self:set_source_line(source_line_offset + paragraph[1])
+        end
         -- Markdown media reuses the inline scanner's destination/reference ownership.
-        local img_path, img_alt, img_video, img_href
         local image_text = quote_depth == 0 and atx_content or line
-        local img_entries = not current_alert_type and inline.image_line(image_text, ref_links) or {}
-        local image_sources = #img_entries > 0 and require("md-render.source_map").new(image_text)
+        local img_entries = raw_images
+          or not current_alert_type and not origin.html and inline.image_line(image_text, ref_links, true)
+          or {}
+        local image_sources = #img_entries > 0 and SourceMap.new(image_text)
         for _, entry in ipairs(img_entries) do
           entry.path = entry.src
-          entry.alt = markdown.render(
-            image_text:sub(entry.label_start, entry.label_end),
-            nil,
-            nil,
-            ref_links,
-            nil,
-            true,
-            { semantic = true }
-          )
+          if entry.label_start then
+            entry.alt = markdown.render(
+              image_text:sub(entry.label_start, entry.label_end),
+              nil,
+              nil,
+              ref_links,
+              nil,
+              true,
+              { semantic = true }
+            )
+          end
           entry.source_row = image_sources:at(entry.start - 1)
         end
         if #img_entries == 0 and not current_alert_type then
+          local img_path, img_alt, img_video, img_href
           -- HTML img: <img src="path" alt="alt"> as sole content on line
           -- Also matches inside headings: # <img ...> or ## <img ...>
           do
@@ -5481,22 +5575,20 @@ function ContentBuilder:render_document(lines, opts)
               end
             end
           end
-        end
 
-        if img_path and img_path ~= "" then
-          local source_row = require("md-render.source_map").new(image_text):at(image_text:match "^%s*()" - 1)
-          table.insert(
-            img_entries,
-            { alt = img_alt, path = img_path, video = img_video, href = img_href, source_row = source_row }
-          )
+          if img_path and img_path ~= "" then
+            local source_row = SourceMap.new(image_text):at(image_text:match "^%s*()" - 1)
+            table.insert(
+              img_entries,
+              { alt = img_alt, path = img_path, video = img_video, href = img_href, source_row = source_row }
+            )
+          end
         end
-
         local saved_image_source = self._current_source_line
-        local image_source_rows = paragraph_sources[src_indices[src_idx]]
         for _, img_entry in ipairs(img_entries) do
           local image = require "md-render.image"
-          if img_entry.source_row and image_source_rows then
-            self:set_source_line(saved_image_source + image_source_rows[img_entry.source_row] - image_source_rows[1])
+          if img_entry.source_row and paragraph then
+            self:set_source_line(saved_image_source + paragraph[img_entry.source_row] - paragraph[1])
           end
           local image_handled = false
 
@@ -5504,7 +5596,6 @@ function ContentBuilder:render_document(lines, opts)
           -- as block images and SVG badges cannot be displayed via Kitty protocol.
           if image.is_url(img_entry.path) and image.is_badge_url(img_entry.path) then
             if #img_entries > 1 and img_entry.start then
-              local before = #self.lines
               self:add_markdown_line(
                 image_text:sub(img_entry.outer_start or img_entry.start, img_entry.outer_finish or img_entry.finish),
                 indent,
@@ -5514,7 +5605,6 @@ function ContentBuilder:render_document(lines, opts)
                 ref_links,
                 footnote_map
               )
-              lines_shown = lines_shown + #self.lines - before
               handled = true
             end
             goto continue_img
@@ -5644,7 +5734,6 @@ function ContentBuilder:render_document(lines, opts)
                 src_url = src_url,
                 video = is_video,
               })
-              lines_shown = lines_shown + header_lines_added + display_rows
               image_handled = true
             end
           end
@@ -5653,16 +5742,7 @@ function ContentBuilder:render_document(lines, opts)
             -- Fallback belongs to this occurrence, even after another image rendered.
             local raw_icon, icon_hl = icons.get_image_icon(img_entry.path, is_video and "video" or "image")
             local img_icon = pad_icon(raw_icon)
-            local fb_lines = self:_emit_image_header(
-              indent,
-              img_icon,
-              icon_hl,
-              display_name,
-              body_width(),
-              "Underlined",
-              img_entry.href
-            )
-            lines_shown = lines_shown + fb_lines
+            self:_emit_image_header(indent, img_icon, icon_hl, display_name, body_width(), "Underlined", img_entry.href)
           end
           handled = true
           ::continue_img::
@@ -5701,7 +5781,6 @@ function ContentBuilder:render_document(lines, opts)
           if in_details and details_summary_rendered and not skip_details_body then
             text_width = math.max(1, text_width - vim.fn.strdisplaywidth "│ ")
           end
-          local paragraph = paragraph_sources[src_indices[src_idx]]
           local in_callout = current_alert_type ~= nil and line:match "^>" ~= nil
           local alert_type, fold_mod = self:add_markdown_line(
             line,
@@ -5713,6 +5792,7 @@ function ContentBuilder:render_document(lines, opts)
             footnote_map,
             paragraph,
             {
+              inline_only = parts ~= nil,
               heading_level = setext_rank,
               list_marker = leaf_marker,
               quote_prefix = quote_prefix,
@@ -5727,6 +5807,7 @@ function ContentBuilder:render_document(lines, opts)
           local src = src_indices[src_idx]
           if
             paragraph
+            and not parts
             and #paragraph == 1
             and lines_after > lines_before
             and not in_details
@@ -5785,6 +5866,7 @@ function ContentBuilder:render_document(lines, opts)
           end
         end
       end
+      if parts then self:set_source_line(src_indices[src_idx] + source_line_offset) end
     end
 
     -- Apply │ prefix to lines rendered within <details> body

@@ -65,7 +65,7 @@ function M.resolve(text, background, ref_links, raw_html)
   background = background or vim.o.background
   local out, pos = {}, 1
   local opening, previous, url, img, img_start
-  local literal, depth
+  local literal = inline.media_literal()
   local parsed = not raw_html and inline.scan(text, ref_links)
   local ranges = require("md-render.markdown").html_literal_ranges(text, raw_html, ref_links, parsed)
   local index = 1
@@ -75,13 +75,8 @@ function M.resolve(text, background, ref_links, raw_html)
     end
     if ranges[index] and first >= ranges[index].start then
       opening = nil
-    elseif literal then
-      if name == literal then
-        depth = depth + (closing and -1 or 1)
-        if depth == 0 then literal = nil end
-      end
-    elseif (name == "pre" or name == "code" or name == "template") and not closing then
-      opening, literal, depth = nil, name, 1
+    elseif literal(name, closing) then
+      opening = nil
     elseif name == "picture" and not closing and not tag:match "/>$" then
       opening, previous, url, img = first, last, nil, nil
     elseif opening then

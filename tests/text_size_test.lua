@@ -1391,5 +1391,124 @@ do
   text_size.setup { enabled = false }
 end
 
+-- Erasing a block covers every row of it, in the given background: Kitty leaves
+-- the heading's background on the rows below the first, and Neovim does not
+-- redraw them when it has a blank line there before and after.
+do
+  local with_icon = { p = { width = 18, scale = 2 }, row = 8, col = 6, icon_col = 3 }
+  assert_eq(
+    text_size._erase_blocks({ with_icon }, "<bg>"),
+    "\x1b7<bg>\x1b[8;6H\x1b[18X\x1b[8;3H\x1b[2X\x1b[9;3H\x1b[21X\x1b8",
+    "both rows, and the separator on the lower one"
+  )
+  local plain = { p = { width = 4, scale = 2 }, row = 1, col = 1 }
+  assert_eq(
+    text_size._erase_blocks({ plain }, "<bg>"),
+    "\x1b7<bg>\x1b[1;1H\x1b[4X\x1b[2;1H\x1b[4X\x1b8",
+    "without an icon"
+  )
+  assert_eq(text_size._erase_blocks({}, "<bg>"), "", "nothing drawn, nothing sent")
+end
+
+-- Scroll an enlarged heading completely off screen. Neither its own color nor
+-- the cursor line should tint the blank rows that replace it.
+with_support(true, function()
+  text_size.setup { enabled = true }
+  local saved, send = {}, vim.api.nvim_ui_send
+  for _, name in ipairs { "Normal", "NormalFloat", "MdRenderH1", "CursorLine" } do
+    saved[name] = vim.api.nvim_get_hl(0, { name = name })
+  end
+  vim.api.nvim_set_hl(0, "MdRenderH1", { bg = 0x337799 })
+  vim.api.nvim_set_hl(0, "CursorLine", { fg = 0xffffff, bg = 0xcc3300 })
+  local writes = {}
+  vim.api.nvim_ui_send = function(bytes)
+    writes[#writes + 1] = bytes
+  end
+
+  local function check(float, normal, floating, expected, mode)
+    local source = vim.api.nvim_get_current_win()
+    local source_hl = vim.wo[source].winhighlight
+    local cursorline = mode == "cursorline"
+    vim.api.nvim_set_hl(0, "Normal", { bg = normal })
+    vim.api.nvim_set_hl(0, "NormalFloat", { bg = floating })
+    local out = render({ "Intro", "", "# Title", "", "Body" }, {
+      max_width = 40,
+      indent = "  ",
+      heading_normal = float and "NormalFloat" or "Normal",
+    })
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.list_extend(out.lines, vim.fn["repeat"]({ "" }, 100)))
+    local win = vim.api.nvim_open_win(
+      buf,
+      true,
+      float and { relative = "editor", row = 2, col = 4, width = 44, height = 8, border = "single" }
+        or { split = "below" }
+    )
+    vim.wo[win].cursorline, vim.wo[win].cursorlineopt = cursorline, "line"
+    vim.cmd "redraw!"
+    local state = text_size.attach(win, out)
+    text_size.paint(state)
+    local p = out.text_placements[1]
+    local title = "48;2;51;119;153m\27]66;s=2;Title"
+    assert_true(writes[#writes]:find(title, 1, true), "heading text keeps its own background")
+    if cursorline then
+      vim.api.nvim_win_set_cursor(win, { p.line + 2, 0 })
+      text_size.paint(state)
+      assert_true(writes[#writes]:find("48;2;204;51;0m\27]66;", 1, true), "the lower margin uses CursorLine")
+      assert_eq(state.cursorline_peer.row, p.line, "the band covers the upper row too")
+    elseif mode == "inactive" then
+      -- Cursor sync can scroll the preview while the source has its own colors.
+      vim.wo[source].winhighlight = "Normal:CursorLine,NormalFloat:CursorLine"
+      vim.api.nvim_set_current_win(source)
+      vim.cmd "redraw!"
+      text_size.paint(state)
+      assert_eq(vim.api.nvim_get_current_win(), source, "the source keeps focus during a preview paint")
+    end
+    local d = state.drawn[1]
+
+    writes = {}
+    vim.api.nvim_win_call(win, function()
+      vim.cmd "normal! 60Gzt"
+    end)
+    vim.cmd "redraw"
+    assert_eq(vim.fn.screenpos(win, p.line + 1, p.col + 1).row, 0, "the old anchor is off screen")
+    local function erase(row)
+      return string.format("\27[%d;%dH\27[%dX", row, d.col, p.width)
+    end
+    assert_eq(
+      table.concat(writes),
+      "\0277" .. expected .. erase(d.row) .. erase(d.row + 1) .. "\0278",
+      "erase only the previous heading cells in the window background"
+    )
+    text_size.paint(state)
+    assert_eq(state.cursorline_peer, nil, "the cursor line extension retires after a scroll")
+    if mode == "inactive" then
+      vim.wo[source].winhighlight = source_hl
+      vim.api.nvim_set_current_win(win)
+    end
+    vim.cmd "normal! gg"
+    text_size.paint(state)
+    assert_true(writes[#writes]:find(title, 1, true), "scrolling back restores both title and heading color")
+    vim.wo[win].winhighlight = float and "NormalFloat:Special" or "Normal:Special"
+    text_size.paint(state)
+    assert_eq(#state.drawn, 0, "custom window colors still use Neovim text")
+    text_size.detach(state)
+    vim.api.nvim_win_close(win, true)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+
+  check(false, 0x102030, 0x405060, "\27[0;48;2;16;32;48m")
+  check(true, 0x102030, 0x405060, "\27[0;48;2;64;80;96m", "cursorline")
+  check(true, 0x102030, nil, "\27[0;48;2;16;32;48m")
+  check(false, nil, 0x405060, "\27[0m", "cursorline")
+  check(false, 0x102030, 0x405060, "\27[0;48;2;16;32;48m", "inactive")
+  check(true, 0x102030, 0x405060, "\27[0;48;2;64;80;96m", "inactive")
+  for name, hl in pairs(saved) do
+    vim.api.nvim_set_hl(0, name, hl)
+  end
+  vim.api.nvim_ui_send = send
+  text_size.setup { enabled = false }
+end)
+
 print(string.format("\ntext_size_test: %d passed, %d failed", pass_count, fail_count))
 if fail_count > 0 then os.exit(1) end

@@ -327,8 +327,14 @@ local function finish_redraw()
   assert(callback, "redraw schedules completion after the TUI flush")
   callback()
 end
+local normal = vim.api.nvim_get_hl(0, { name = "Normal" })
+local heading = vim.api.nvim_get_hl(0, { name = "MdRenderH2" })
+vim.api.nvim_set_hl(0, "Normal", { bg = 0x102030 })
+vim.api.nvim_set_hl(0, "MdRenderH2", { bg = 0x506070 })
 state = size.attach(win, content)
 size.paint(state)
+local first, second = state.drawn[1], state.drawn[2]
+assert(first.styles[1]:find("48;2;80;96;112m", 1, true), "the heading has a distinct background")
 writes = {}
 provider.on_start()
 assert(#writes == 0, "unchanged positions do not erase headings")
@@ -337,15 +343,22 @@ assert(#writes == 0, "body redraw leaves unmoved headings alone")
 local p = content.text_placements[1]
 provider.on_range(nil, win, buf, p.line + 1, 0, p.line + 2, 0)
 assert(#writes > 0 and state.erased[1].p == p, "erase multicells before drawing their lower row")
+local function erase(row)
+  return string.format("\27[%d;%dH\27[%dX", row + ctx.top, first.col + ctx.left, p.width)
+end
 assert(
-  writes[1]:gsub("\27\27", "\27"):find(state.erased[1].sgr, 1, true),
-  "erase with the heading background, not terminal-default black"
+  writes[1] == tmux.wrap("\0277\27[0;48;2;16;32;48m" .. erase(first.row) .. erase(first.row + 1) .. "\0278"),
+  "erase both rows in the pane's window background at the previous client coordinates"
 )
+assert(#writes == 1 and #state.drawn == 1 and state.drawn[1] == second, "keep the other heading intact")
 state.owes_invalidate = true
 local invalidations = size._stats.invalidations
 finish_redraw()
 assert(not state.owes_invalidate, "finish the cleanup in the current frame")
 assert(size._stats.invalidations == invalidations, "already-erased blocks need no forced repaint")
+assert(writes[2]:gsub("\27\27", "\27"):find(first.styles[1] .. "\27]66;", 1, true), "restore the heading's colors")
+vim.api.nvim_set_hl(0, "Normal", normal)
+vim.api.nvim_set_hl(0, "MdRenderH2", heading)
 
 local redraw_api, redraw_requests = vim.api.nvim__redraw, {}
 vim.api.nvim__redraw = function(opts)

@@ -662,6 +662,7 @@ end
 ---@field last_drawn integer? how many placements the previous paint drew
 ---@field drawn table[]? placements at their last painted screen positions
 ---@field erased table[]? blocks cleared before the current TUI redraw
+---@field erase_sgr string? the window background when the blocks were painted
 ---@field owes_invalidate boolean? a write went out without clearing what it replaced
 ---@field last_event_at integer? loop time of the last repaint request
 
@@ -996,6 +997,57 @@ local function set_cursorline_row(state, peer)
   state.cursorline_peer = peer
 end
 
+--- The SGR for a cell with nothing in it.
+--- Windows with custom highlights already use plain text in visible_placements.
+---@return string
+local function background_sgr()
+  local bg
+  if vim.api.nvim_win_get_config(0).relative ~= "" then
+    bg = vim.api.nvim_get_hl(0, { name = "NormalFloat", link = false }).bg
+  end
+  bg = bg or vim.api.nvim_get_hl(0, { name = "Normal", link = false }).bg
+  if not bg then return "\x1b[0m" end
+  return string.format(
+    "\x1b[0;48;2;%d;%d;%dm",
+    bit.rshift(bg, 16),
+    bit.band(bit.rshift(bg, 8), 0xff),
+    bit.band(bg, 0xff)
+  )
+end
+
+--- The escapes that erase every row of the blocks in `drawn`.
+---
+--- Erasing the first row takes the whole multicell with it, but Kitty leaves
+--- the background on the rows below. Neovim has those down as blank lines, so
+--- when the next screen has a blank there too (an image is nothing but blank
+--- lines to it) it sends nothing, and a band in the heading's color stays
+--- behind. Those rows are therefore erased as well, and in the window's
+--- background, which is what Neovim believes is there.
+---@param drawn { p: MdRender.TextPlacement, row: integer, col: integer, icon_col: integer? }[]
+---@param sgr string
+---@param ctx? table tmux pane geometry
+---@return string
+local function erase_blocks(drawn, sgr, ctx)
+  local out = {}
+  local function erase(row, col, width)
+    table.insert(out, position(row, col, ctx) .. string.format("\x1b[%dX", width))
+  end
+  for _, d in ipairs(drawn) do
+    -- Keep the unscaled icon separator on the first row intact.
+    erase(d.row, d.col, d.p.width)
+    if d.icon_col then erase(d.row, d.icon_col, d.p.scale) end
+    -- Below it the separator is ours too; see `write_runs`.
+    local left = d.icon_col or d.col
+    for row = d.row + 1, d.row + d.p.scale - 1 do
+      erase(row, left, d.col + d.p.width - left)
+    end
+  end
+  if #out == 0 then return "" end
+  return "\x1b7" .. sgr .. table.concat(out) .. "\x1b8"
+end
+
+M._erase_blocks = erase_blocks
+
 --- Write the runs for `drawn` where they currently sit.
 ---@param state MdRender.TextSizeState
 ---@param drawn { p: MdRender.TextPlacement, row: integer, col: integer, icon_col: integer? }[]
@@ -1010,6 +1062,9 @@ local function write_runs(state, drawn)
   end
   set_cursorline_row(state, peer)
   if #drawn == 0 then return end
+  -- Resolving links respects the current window's winhighlight. Capture the
+  -- preview's background here, before the redraw provider needs to erase it.
+  state.erase_sgr = vim.api.nvim_win_call(state.win, background_sgr)
   local out = {}
   for _, d in ipairs(drawn) do
     local sgr = d.sgr
@@ -1379,20 +1434,18 @@ local decoration_pending = false
 -- Clearing the whole block before its lower row is redrawn prevents Kitty's
 -- multicell cursor advance from shifting the following text.
 local function erase_runs(state, ctx, should_erase)
-  local out, kept = {}, {}
+  local cleared, kept = {}, {}
   for _, d in ipairs(state.drawn or {}) do
     if should_erase(d) then
-      -- ECH uses the current background; keep the heading background while clearing.
-      table.insert(out, d.sgr .. position(d.row, d.col, ctx) .. string.format("\x1b[%dX", d.p.width))
-      if d.icon_col then table.insert(out, position(d.row, d.icon_col, ctx) .. string.format("\x1b[%dX", d.p.scale)) end
-      state.erased = state.erased or {}
-      table.insert(state.erased, d)
+      table.insert(cleared, d)
     else
       table.insert(kept, d)
     end
   end
+  if #cleared == 0 then return end
   state.drawn = kept
-  if #out > 0 then send("\x1b7" .. table.concat(out) .. "\x1b8", ctx) end
+  state.erased = state.erased and vim.list_extend(state.erased, cleared) or cleared
+  send(erase_blocks(cleared, state.erase_sgr or "\x1b[0m", ctx), ctx)
 end
 
 -- Unlike autocmds, this also runs during plugin redraws with eventignore=all.

@@ -3218,6 +3218,16 @@ local function mark_html_token_rows(lines, source_origins, list_bases)
         end
         html = resolved
       end
+      local first = source_origins[group.sources[1]]
+      if kind == 6 and not first.list_column and #first.quote_columns == 0 then
+        local parts, last = inline_html.raw_paragraph(html, group.lines[1], group.sources)
+        if parts then
+          first.html_parts = parts
+          for row = 2, last do
+            source_origins[group.sources[row]].html_part_hidden = true
+          end
+        end
+      end
     end
     local literal_ranges = Markdown.html_literal_ranges(html, true)
     local literal_index, literal_offset = 1, 1
@@ -3457,27 +3467,6 @@ function ContentBuilder:render_document(lines, opts)
         end
       end
       index = index + 1
-    end
-    -- A raw paragraph can start and finish on different physical rows.
-    -- Only a complete pair with text on the opening row can be joined.
-    local start = group.sources[1]
-    local first = source_origins[start]
-    local tag, body = html_opening(group.lines[1], "p")
-    if tag and body:find "%S" and not first.list_column and #first.quote_columns == 0 and not next(literal_ranges) then
-      local _, close = html_closing("p", #group.lines[1] - #body + 1)
-      if close then
-        local last = 1
-        while source_starts[last + 1] and source_starts[last + 1] <= close do
-          last = last + 1
-        end
-        local text = html:sub(1, (source_starts[last + 1] or #html + 2) - 2)
-        first.html_parts = inline_html.split(text, group.sources, inline.html_tags(text), true)
-        if first.html_parts then
-          for row = 2, last do
-            source_origins[group.sources[row]].html_part_hidden = true
-          end
-        end
-      end
     end
     local text, highlights, links = markdown.render_html(html)
     local rows = vim.split(text, "\n", { plain = true })
@@ -4467,11 +4456,12 @@ function ContentBuilder:render_document(lines, opts)
       and not origin.code
       and (html_heading_level ~= nil or (not origin.html and (setext_rank ~= nil or atx_level ~= nil)))
 
+    local paragraph_ranges
     -- Handle <details>/<summary> HTML blocks (outside code blocks)
     if structure_html or in_details_summary then
       local detail_tokens = {}
-      local owned_ranges = not origin.html and inline.standard_ranges(line, ref_links) or nil
-      for first, last, token in html_structure_tags(line, details_raw_state, owned_ranges, literal_ranges) do
+      paragraph_ranges = not origin.html and inline.standard_ranges(line, ref_links) or nil
+      for first, last, token in html_structure_tags(line, details_raw_state, paragraph_ranges, literal_ranges) do
         local name, closing = inline.html_name(token)
         if name == "details" then
           detail_tokens[#detail_tokens + 1] = { first = first, last = last, closing = closing }
@@ -5047,19 +5037,9 @@ function ContentBuilder:render_document(lines, opts)
       goto continue
     end
 
-    -- Keep raw rows with Markdown spelling or an enclosing anchor on the
-    -- original HTML path. Each standalone tag must own exactly one link.
     local raw_images
-    local image_row = origin.html and html_rows[src_indices[src_idx]]
-    if image_row and #image_row.links > 1 and display_html and quote_depth == 0 and container_indent == "" then
-      raw_images = inline.image_line(line, nil, true)
-      if raw_images and #raw_images ~= #image_row.links then raw_images = nil end
-      for i, entry in ipairs(raw_images or {}) do
-        if entry.label_start or entry.src ~= image_row.links[i].url then
-          raw_images = nil
-          break
-        end
-      end
+    if origin.html and display_html and quote_depth == 0 and container_indent == "" then
+      raw_images = inline_html.image_row(line, html_rows[src_indices[src_idx]])
     end
 
     -- Handle markdown thematic breaks (---, ***, ___, etc.)
@@ -5069,7 +5049,6 @@ function ContentBuilder:render_document(lines, opts)
       or (
         origin.html
         and not raw_images
-        and not origin.html_parts
         and not html_image_tag(line)
         and not line:lower():match "^%s*<video[%s>].-</video>%s*$"
       )
@@ -5089,6 +5068,26 @@ function ContentBuilder:render_document(lines, opts)
           heading_source = html_heading_source,
         })
         self.text_scale = text_scale
+        if in_details and details_summary_rendered then apply_details_body_prefix(before, #self.lines) end
+        lines_shown = lines_shown + #self.lines - before
+      elseif origin.html_parts and not skip_details_body then
+        local before = #self.lines
+        for _, part in ipairs(origin.html_parts) do
+          if lines_shown + #self.lines - before >= max_lines then break end
+          self:set_source_line(part.sources[1] + source_line_offset)
+          self:add_markdown_line(
+            part.text,
+            indent,
+            body_width(),
+            repo_base_url,
+            autolinks,
+            nil,
+            nil,
+            part.sources,
+            { raw_html = true }
+          )
+        end
+        self:set_source_line(src_indices[src_idx] + source_line_offset)
         if in_details and details_summary_rendered then apply_details_body_prefix(before, #self.lines) end
         lines_shown = lines_shown + #self.lines - before
       elseif not skip_details_body then
@@ -5452,7 +5451,7 @@ function ContentBuilder:render_document(lines, opts)
       end
 
       local paragraph = paragraph_sources[src_indices[src_idx]]
-      local parts = origin.html_parts
+      local parts
       if
         not handled
         and paragraph
@@ -5462,18 +5461,26 @@ function ContentBuilder:render_document(lines, opts)
         and not origin.list_column
         and quote_depth == 0
         and not current_alert_type
-        and not line:find("|", 1, true)
-        and (line:find "</?[pP][%s>]" or line:find "</?[dD][iI][vV][%s>]")
+        and paragraph_ranges
       then
         local open
-        parts, open = inline_html.split(
-          line,
-          paragraph,
-          html_structure_tags(line, nil, inline.standard_ranges(line, ref_links), literal_ranges)
-        )
-        if open == "p" then in_p_tag = true end
+        parts, open = inline_html.split(line, paragraph, paragraph_ranges)
+        -- A closing tag at the start of the next line begins a raw HTML block.
+        local next_src = paragraph[#paragraph] + 1
+        local next_origin = open and source_origins[next_src]
+        if next_origin and next_origin.html == next_src then
+          local tail = inline_html.closing_tail(original_lines[next_src], open)
+          if tail then
+            if tail == "" then
+              next_origin.html_part_hidden = true
+            else
+              next_origin.html_parts = { { text = tail, sources = { next_src } } }
+            end
+          end
+        end
       end
-      for part_index = 1, handled and 0 or parts and #parts or 1 do
+      local part_count = parts and #parts or 1
+      for part_index = 1, handled and 0 or part_count do
         if parts then
           if lines_shown + #self.lines - lines_before >= max_lines then break end
           handled = false
@@ -5579,7 +5586,6 @@ function ContentBuilder:render_document(lines, opts)
           -- as block images and SVG badges cannot be displayed via Kitty protocol.
           if image.is_url(img_entry.path) and image.is_badge_url(img_entry.path) then
             if #img_entries > 1 and img_entry.start then
-              local before = #self.lines
               self:add_markdown_line(
                 image_text:sub(img_entry.outer_start or img_entry.start, img_entry.outer_finish or img_entry.finish),
                 indent,
@@ -5589,7 +5595,6 @@ function ContentBuilder:render_document(lines, opts)
                 ref_links,
                 footnote_map
               )
-              lines_shown = lines_shown + #self.lines - before
               handled = true
             end
             goto continue_img
@@ -5719,7 +5724,6 @@ function ContentBuilder:render_document(lines, opts)
                 src_url = src_url,
                 video = is_video,
               })
-              lines_shown = lines_shown + header_lines_added + display_rows
               image_handled = true
             end
           end
@@ -5728,16 +5732,7 @@ function ContentBuilder:render_document(lines, opts)
             -- Fallback belongs to this occurrence, even after another image rendered.
             local raw_icon, icon_hl = icons.get_image_icon(img_entry.path, is_video and "video" or "image")
             local img_icon = pad_icon(raw_icon)
-            local fb_lines = self:_emit_image_header(
-              indent,
-              img_icon,
-              icon_hl,
-              display_name,
-              body_width(),
-              "Underlined",
-              img_entry.href
-            )
-            lines_shown = lines_shown + fb_lines
+            self:_emit_image_header(indent, img_icon, icon_hl, display_name, body_width(), "Underlined", img_entry.href)
           end
           handled = true
           ::continue_img::
@@ -5788,7 +5783,6 @@ function ContentBuilder:render_document(lines, opts)
             paragraph,
             {
               inline_only = parts ~= nil,
-              raw_html = origin.html_parts ~= nil,
               heading_level = setext_rank,
               list_marker = leaf_marker,
               quote_prefix = quote_prefix,

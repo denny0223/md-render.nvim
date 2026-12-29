@@ -140,6 +140,71 @@ local function build(lines, offset)
   return b:result()
 end
 
+test("mixed image rows keep each source, caption and enclosing link", function()
+  local first = [[<IMG alt="x > src='wrong.png'" data-src="missing.png" src="test_4x4.png">]]
+  local last = [[<img alt='*literal*' src='https://example.invalid/last.png?a=1&amp;b=2' />]]
+  local content = build({
+    first .. " [![**middle**][logo]](guide.md) " .. last,
+    "",
+    "[logo]: test_4x4.png",
+    "",
+    "[after](next.md)",
+  }, 10)
+  local images = content.image_placements
+  assert_eq(#images, 3, "all three occurrences")
+  assert_eq(images[1].path, fixtures .. "/test_4x4.png", "real src after quoted > and fake attributes")
+  assert_eq(images[3].src_url, "https://example.invalid/last.png?a=1&b=2", "remote query separator")
+  assert_eq(
+    vim.tbl_map(function(p)
+      return { p.display_name, content.source_line_map[p.line + 1] }
+    end, images),
+    { { "x > src='wrong.png'", 11 }, { "middle", 11 }, { "*literal*", 11 } },
+    "caption ownership"
+  )
+  assert_eq(#content.link_metadata, 2, "only the linked image and following link")
+  local link = content.link_metadata[1]
+  assert_eq({ link.url, link.line }, { "guide.md", images[2].line - 1 }, "href follows its own occurrence")
+  assert_eq(content.link_metadata[2].url, "next.md", "following link remains independent")
+end)
+
+test("adjacent pictures keep the source row of each img", function()
+  local source = '<source srcset="test_4x4.png">'
+  local first = pic(source, '<img src="missing.png" alt="first">')
+  local last = '<img src="test_4x4.png" alt="last"></picture>'
+  for _, lines in ipairs { { first .. "<picture>" .. last }, { first .. " <picture>", last } } do
+    local content = build(lines)
+    assert_eq(
+      vim.tbl_map(function(p)
+        return { p.display_name, content.source_line_map[p.line + 1] }
+      end, content.image_placements),
+      { { "first", 1 }, { "last", #lines } },
+      "each picture owns its fallback row"
+    )
+  end
+end)
+
+test("only complete, image-only rows use the block layout", function()
+  local tag = '<img src="test_4x4.png" alt="photo">'
+  local pair = tag .. tag
+  local raw = build { "<div>", pair, "</div>" }
+  assert_eq(#raw.image_placements, 2, "a raw HTML row can hold two images")
+  for _, case in ipairs {
+    { { "before " .. tag .. " " .. pic("", tag) .. " after" }, "after" },
+    { { tag .. [[<img alt="missing" data-src="test_4x4.png">]] .. tag }, "missing" },
+    { { "<div>", tag .. " ![literal](test_4x4.png) " .. tag, "</div>" }, "![literal](test_4x4.png)" },
+    { { "> <div>", "> " .. pair, "> </div>" }, "photo" },
+    { { "- <div>", "  " .. pair, "  </div>" }, "photo" },
+    { { "| A |", "|---|", "| " .. pair .. " |" }, "photo" },
+  } do
+    local content = build(case[1])
+    assert_eq(#content.image_placements, 0, "keep the existing text layout for " .. case[1][1])
+    assert_eq(table.concat(content.lines):find(case[2], 1, true) ~= nil, true, "retain " .. case[2])
+  end
+  local linked = build { '<a href="guide.md">', pair, "</a>" }
+  assert_eq(#linked.image_placements, 0, "an enclosing anchor stays with the raw row")
+  assert_eq(linked.link_metadata[1].url, "guide.md", "the anchor is preserved")
+end)
+
 test("a picture over several lines becomes an image placement", function()
   vim.o.background = "dark"
   local content = build {

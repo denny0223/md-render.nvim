@@ -35,9 +35,12 @@ local function test(name, fn)
 end
 
 --- The text (without blank and image rows) and the image titles of `lines`.
-local function render(lines)
+local function render(lines, opts)
   local b = ContentBuilder.new()
-  b:render_document(lines, { max_width = 80, indent = "", buf_dir = vim.fn.getcwd() .. "/tests/fixtures" })
+  b:render_document(
+    lines,
+    vim.tbl_extend("force", { max_width = 80, indent = "", buf_dir = vim.fn.getcwd() .. "/tests/fixtures" }, opts or {})
+  )
   local content = b:result()
   local images, image_rows = {}, {}
   for _, p in ipairs(content.image_placements) do
@@ -87,16 +90,22 @@ test("lines whose tags must stay on them are left alone", function()
 end)
 
 test("a <picture> that starts in the middle of a line", function()
-  local text, images = render {
+  local text, images, content = render({
     'before <p align="center"> <picture> <source media="(prefers-color-scheme: dark)" srcset="test_4x4.png">',
     '    <img src="missing.png" alt="pic">',
     "  </picture>",
     "</p>",
     "",
     "after",
-  }
+  }, { source_line_offset = 10 })
   assert_eq(images, { "pic" }, "the image is placed")
   assert_eq(text, { "before", "after" }, "no tag is left")
+  local pic = content.image_placements[1]
+  assert_eq(
+    { pic.path, content.source_line_map[pic.line + 1] },
+    { vim.fn.getcwd() .. "/tests/fixtures/test_4x4.png", 12 },
+    "selected source and img row"
+  )
 end)
 
 test("a <picture> within a sentence becomes a link in it", function()
@@ -120,6 +129,99 @@ test("several <img> on one line are all shown, in order", function()
   local _, pictures =
     render { '<picture><img src="test_4x4.png" alt="a"></picture> <picture><img src="test_4x4.png" alt="b"></picture>' }
   assert_eq(pictures, { "a", "b" }, "two pictures")
+  local _, separate = render { 'lead <p><img src="test_4x4.png" alt="a"></p><p><img src="test_4x4.png" alt="b"></p>' }
+  assert_eq(separate, { "a", "b" }, "underscores in attributes stay with their tags")
+end)
+
+test("only parsed HTML can break a paragraph", function()
+  local tag = '<img src="test_4x4.png" alt="hidden">'
+  local text, images = render {
+    "lead %% <div>" .. tag .. "</div> %% <!-- <p>hidden</p> --> end <p>ok</p> after",
+  }
+  assert_eq(text, { "lead end", "ok", "after" }, "hidden content stays hidden")
+  assert_eq(images, {}, "comments cannot request media")
+  for _, line in ipairs {
+    "text <template><template></template><p>" .. tag .. "</p></template> end",
+    "text <code><code></code><p>" .. tag .. "</p></code> end",
+    "text [link <p>" .. tag .. "</p>](real.md) end",
+    "text $<p>" .. tag .. "</p>$ end",
+  } do
+    local _, placements = render { line }
+    assert_eq(placements, {}, "no promotion in " .. line)
+  end
+  assert_eq((render { "a **bold <p>text</p> end**" }), { "a bold <p>text</p> end" }, "spanning emphasis")
+  assert_eq(
+    (render { [[alpha ``<p>sa`mple</p>`` [尾](next.md "<p>trap</p>")]] }),
+    { "alpha <p>sa`mple</p> 尾" },
+    "code span and link title"
+  )
+end)
+
+test("breaks do not create Markdown blocks", function()
+  local text, _, content = render {
+    'before <p title="foo > bar">**ok** [鏈](next.md)</p> # heading <div>[id]: go</div> [id]',
+  }
+  assert_eq(text, { "before", "ok 鏈", "# heading", "[id]: go", "[id]" }, "block syntax stays literal")
+  assert_eq(#content.link_metadata, 1, "only the real link")
+  local link = content.link_metadata[1]
+  assert_eq(
+    { link.url, content.lines[link.line + 1]:sub(link.col_start + 1, link.col_end) },
+    { "next.md", "鏈" },
+    "UTF-8 link"
+  )
+  assert_eq((render { "a <p>- item</p> ---" }), { "a", "- item", "---" }, "list and rule")
+  assert_eq((render { "a <p>x</p> b", "---" })[1], "## a <p>x</p> b", "setext heading owns its line")
+  assert_eq((render { "a <div>outer <p>inner</p></div> tail" }), { "a", "outer", "inner", "tail" }, "nested breaks")
+  assert_eq((render { "a <p>inner", "</p> tail" }), { "a", "inner", "tail" }, "following raw closing row")
+  assert_eq((render { "<div>one</div> trailing" }), { "one", "trailing" }, "raw suffix shown once")
+end)
+
+test("raw paragraphs preserve folds, literal embeds and cross-row anchors", function()
+  local text, images =
+    render { "<p>one", "<details><summary>Title</summary>", 'hidden <img src="test_4x4.png">', "</details>", "two</p>" }
+  assert_eq(table.concat(text):find("hidden", 1, true), nil, "collapsed body stays hidden")
+  assert_eq(images, {}, "no images in collapsed content")
+  text, images = render { "<p>first</p> <p>![[test_4x4.png]]</p>" }
+  assert_eq(text, { "first", "![[test_4x4.png]]" }, "raw Markdown is literal")
+  assert_eq(images, {}, "raw Markdown cannot request images")
+  local _, captions, content = render { '<p><a href="guide.md">', '<img src="test_4x4.png" alt="photo">', "</a></p>" }
+  assert_eq(captions, { "photo" }, "standalone image retained")
+  assert_eq(content.link_metadata[1].url, "guide.md", "enclosing anchor retained")
+  assert_eq(content.source_line_map[content.image_placements[1].line + 1], 2, "image row")
+  local _, _, anchors = render { "<p>one", 'two</p><a href="guide.md">MORE', "LINE</a>" }
+  assert_eq(#anchors.link_metadata, 2, "anchor spans two rows")
+end)
+
+test("a picture cannot consume the following block", function()
+  for _, block in ipairs {
+    { "```html", '<img src="test_4x4.png" alt="trap">', "```" },
+    { "<pre>", "literal <p>x</p>", "</pre>" },
+  } do
+    local _, images, content =
+      render { "see <picture>", block[1], block[2], "</picture>", block[3], "", "[tail](next.md)" }
+    assert_eq(images, {}, "no image across the boundary")
+    local rows = {}
+    for i, line in ipairs(content.lines) do
+      rows[content.source_line_map[i]] = line
+    end
+    assert_eq({ rows[3], rows[4] }, { block[2], "</picture>" }, "literal rows")
+    assert_eq(content.source_line_map[content.link_metadata[1].line + 1], 7, "following link")
+  end
+end)
+
+test("image rows count once toward the preview limit", function()
+  local text, captions, content = render(
+    { 'one <p><img src="test_4x4.png" alt="pic"></p> [tail](guide.md)' },
+    { max_lines = 5 }
+  )
+  assert_eq(text, { "one", "tail" }, "room for trailing text")
+  assert_eq(captions, { "pic" }, "image retained")
+  assert_eq(content.link_metadata[1].url, "guide.md", "tail is navigable")
+  assert_eq(
+    (render({ "one <p>two</p> three" }, { max_lines = 2 })),
+    { "one", "two", "... (truncated)" },
+    "text truncates at limit"
+  )
 end)
 
 print(string.format("\ninline_html_test: %d passed, %d failed", pass_count, fail_count))
